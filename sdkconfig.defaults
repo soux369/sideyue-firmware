@@ -1,0 +1,38 @@
+# MuseDive HID: Bluetooth mouse + keyboard and the AdvLink command service for the MuseDive iPhone app.
+# Per chip: sdkconfig.defaults.<chip> (loaded by ESP-IDF). Per board: boards/sdkconfig.board.<board>.
+
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+# One link for the enrolled iPhone (HID + AdvLink); a second slot lets the board advertise MG-dive and accept an
+# unbonded Community Pairing v5 setup connection while the phone stays linked; a third slot keeps restart/stray
+# teardown from hitting BLE_HS_ENOMEM in ble_gap_adv_start.
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+# = ADVP_PHONES_MAX: every enrolled phone keeps its bond.
+CONFIG_BT_NIMBLE_MAX_BONDS=4
+# One bonded phone keeps about 8 subscriptions (3 HID reports, reply, status, Service Changed, spare).
+CONFIG_BT_NIMBLE_MAX_CCCDS=24
+# Bonding with an iPhone overflowed the 4 KB host stack on the Muse SDK's HID build.
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+# 512 accepts up to 509 B pairing writes from the Muse app (ADVP_PAIR_MAX_CHUNK=512).
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=512
+CONFIG_BT_NIMBLE_SVC_GAP_DEVICE_NAME="Dive Yue"
+
+# One 4 MB DIO image boots on every common module of a chip (4, 8 or 16 MB; QIO or DIO flash). PSRAM stays off
+# (the default), so modules with octal or quad PSRAM boot the same image.
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_hid_4mb.csv"
+
+CONFIG_ESP_TASK_WDT_PANIC=y
+
+# ペアリング中継のnotifyバーストでmbuf枯渇しないよう拡張
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=96
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=32
+# Museアプリのwrite-without-responseバースト（provision 4断片）で
+# コントローラ→ホストACLバッファが溢れて先頭断片が落ちないよう拡張
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=40

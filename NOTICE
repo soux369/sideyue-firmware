@@ -1,0 +1,30 @@
+Side Yue Board Firmware (dive-yue-hid)
+Copyright 2026 Side Yue Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product is derived from MuseDive for iPhone (Firmware/musedive-hid),
+Copyright 2026 notef, licensed under the Apache License, Version 2.0.
+
+This product includes software translated or modeled from the Muse Gadget SDK
+(https://github.com/facebookincubator/muse-gadget-sdk, commit 6a1630e),
+Copyright (c) Meta Platforms, Inc. and affiliates,
+licensed under the Apache License, Version 2.0.
+
+This product includes protocol compatibility and notices adapted from
+ESP32 iPhone Agent (https://github.com/onehumanbeing/esp32-iphone-agent, commit 5e47d3b),
+Copyright (c) 2026 Henry Yuan, licensed under the MIT License.
+Based on ESP32 iPhone Agent by Henry Yuan.
+
+This product includes HID report descriptor structures modeled on TinyUSB
+(https://github.com/hathach/tinyusb), Copyright (c) 2019 Ha Thach,
+licensed under the MIT License.
+
+Modifications and additions in Side Yue Board Firmware (2026-12):
+- Single-contact BLE HID Touch Screen Digitizer (Usage Page 0x0D, Report ID 4)
+  and touch/touchdown/touchmove/touchup/touchswipe commands
+- BLE HID Unicode input (Usage Page 0x10, Report ID 5) and utype command (advp_unicode.*)
+- Community Pairing v5 BLE relay over AdvLink JSON (advp_pair.*)
+- Relative pointer move pacing cap and Y-gain scaling (advp_move_gain.h)
+
+See THIRD_PARTY_NOTICES.md and LICENSES/ for full license texts and component details.
