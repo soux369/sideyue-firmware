@@ -58,7 +58,9 @@ static const uint8_t REPORT_MAP[] = {
     0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, 0x95, 0x01, 0x75, 0x10, 0x81, 0x00,
     0xC0,
     /* Dive Yue: single-contact Touch Screen digitizer (Usage Page 0x0D), absolute 0..10000.
-     * iOS delivers these as touches only with Accessibility > Zoom ON at 1x. */
+     * iOS-only layout (Accessibility > Zoom ON at 1x); In Range (0x32) and Contact Count Maximum (0x55)
+     * are intentionally omitted so the descriptor stays byte-for-byte identical to existing iOS pairings
+     * (Windows/Android hosts may require them). */
     0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, REPORT_TOUCH,
     0x09, 0x22, 0xA1, 0x02,
     0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
@@ -124,12 +126,15 @@ static int app_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
                 advp_pair_zero(line, sizeof(line));
                 if (!ok) return BLE_ATT_ERR_WRITE_NOT_PERMITTED;
             } else {
-                advp_queue_app_command(line);
+                if (!advp_queue_app_command(line)) {
+                    ESP_LOGW(TAG, "cmd queue full: dropping write (conn=%u len=%u)", conn, len);
+                    return BLE_ATT_ERR_INSUFFICIENT_RES;
+                }
             }
         }
         return 0;
     }
-    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) return 0;   /* net: nothing to configure */
+    if (ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) return advp_trusted(conn) ? 0 : BLE_ATT_ERR_WRITE_NOT_PERMITTED;   /* net: nothing to configure */
     if (!advp_trusted(conn)) return append(ctxt->om, "{}", 2);
     if (ble_uuid_cmp(uuid, &STATUS_UUID.u) == 0) {
         char json[200];
@@ -258,9 +263,11 @@ static const struct ble_gatt_svc_def SERVICES[] = {
             { .uuid = BLE_UUID16_DECLARE(0x2A4A), .access_cb = hid_access, .flags = BLE_GATT_CHR_F_READ },
             { .uuid = BLE_UUID16_DECLARE(0x2A4B), .access_cb = hid_access,
               .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC },
-            { .uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_access, .flags = BLE_GATT_CHR_F_WRITE_NO_RSP },
+            { .uuid = BLE_UUID16_DECLARE(0x2A4C), .access_cb = hid_access,
+              .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC },
             { .uuid = BLE_UUID16_DECLARE(0x2A4E), .access_cb = hid_access,
-              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_WRITE_NO_RSP },
+              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                       BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC },
             { .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = report_access, .arg = (void *)&REF_MOUSE,
               .flags = F_INPUT, .val_handle = &advp_handles.input[REPORT_MOUSE], .descriptors = REPORT_REF(REF_MOUSE) },
             { .uuid = BLE_UUID16_DECLARE(0x2A4D), .access_cb = report_access, .arg = (void *)&REF_KEYBOARD,

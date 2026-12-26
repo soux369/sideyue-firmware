@@ -14,7 +14,7 @@ Report Protocol のみ対応（HID 1.11）。以下の 5 つのレポート（Re
 |---|---|---|---|---|
 | `1` | Mouse（Input） | Generic Desktop (`0x01`) / Mouse (`0x02`) | 5 B（buttons, dx, dy, wheel, pan） | AssistiveTouch 相対ポインタ操作 |
 | `2` | Keyboard（Input / Output） | Generic Desktop (`0x01`) / Keyboard (`0x06`) | Input 8 B / Output 1 B（LED） | ASCII 入力・ショートカットキー |
-| `3` | Consumer Control（Input） | Consumer (`0x0C`) / Consumer Control (`0x01`) | 2 B（16-bit usage） | `key eject`（`0x00B8`、オンスクリーンキーボード切替） |
+| `3` | Consumer Control（Input） | Consumer (`0x0C`) / Consumer Control (`0x01`) | 2 B（16-bit usage, `0x0000..0x03FF`） | AC Home (`0x0223`)、メディア再生/一時停止/曲送り/戻し、音量/ミュート、輝度、`eject` (`0x00B8`) |
 | `4` | Touch Screen Digitizer（Input） | Digitizer (`0x0D`) / Touch Screen (`0x04`) | 7 B（tip/pad, contactId, x:u16, y:u16, contactCount） | 絶対座標タッチ（`0..10000`） |
 | `5` | Unicode Keyboard（Input） | Generic Desktop (`0x01`) Keyboard 内に Unicode (`0x10`) | 2 B（UTF-16 code unit, `0x0000` でリリース） | 日本語・絵文字等の直接入力（`utype`） |
 
@@ -74,12 +74,13 @@ Community Pairing v5 セットアップサービスを中継する際に使用�
 | `press` / `release` | 左ボタン押下 / 解放 | 未解放のまま 5 秒無通信で自動解放 |
 | `press_for MS` | 指定ミリ秒（`1..60000`）押下して自動解放 | — |
 | `flick DX DY [SPEED]` | ドラッグ・フリック | `DX, DY` は `±4000` まで。速度維持のため Y スケーリングなし |
-| `scroll WHEEL PAN` | スクロール（int8） | iOS 環境では無効な場合あり |
-| `key <combo>` | キー入力（例: `enter`, `cmd+space`, `eject`） | 30 ms 保持（`eject` は Consumer `0x00B8` を 40 ms） |
+| `scroll WHEEL [PAN]` | スクロール（`-127..127` にクランプ） | Mouse Report の Wheel (`0x38`) / AC Pan (`0x0238`) 送信 |
+| `key <combo>` | キー入力（例: `escape`, `enter`, `cmd+h`, `cmd+tab`, `cmd+space`, `cmd+f`, `cmd+l`, `ac_home`, `eject`） | 大小文字不問。修飾付きは修飾先行20 ms→主キー50 ms保持→主キー解放20 ms→修飾解放。Consumer 名は 40 ms 保持 |
+| `consumer <name\|0xHEX>` | Consumer Control 送信（`ac_home`, `play_pause`, `next_track`, `prev_track`, `stop`, `vol_up`, `vol_down`, `mute`, `bright_up`, `bright_down`, `eject`, `ac_back`, `ac_search`, または `0x0001..0x03FF`） | 40 ms 保持して解放 |
 | `type <ASCII>` | ASCII 文字列を US 配列キーボードで入力 | 送信上限 4000 ms |
 | `touch X Y [HOLD_MS]` | 絶対座標タップ | `X, Y` は `0..10000`、`HOLD_MS` は `10..5000`（既定 `100` ms、40 ms 以上は中間で Tip=1 再送） |
 | `touchdown X Y` / `touchmove X Y` / `touchup` | 絶対座標タッチの個別制御 | ドラッグや長押し合成用 |
-| `touchswipe X1 Y1 X2 Y2 [MS]` | 絶対座標スワイプ（20 ステップ補間） | `MS` は `40..5000`（既定 `260` ms） |
+| `touchswipe X1 Y1 X2 Y2 [MS]` | 絶対座標スワイプ（約 13 ms 間隔、4〜40 ステップ補間、既定 260 ms で 20 ステップ） | `MS` は `40..5000`（既定 `260` ms） |
 | `utype <hex>` | UTF-16LE hex による Unicode 直接入力 | 詳細は第 4 節 |
 
 ---

@@ -7,6 +7,7 @@
 #include "advp_enroll.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -94,7 +95,9 @@ static void button_step(int64_t now_ms)
 static void board_task(void *arg)
 {
     (void)arg;
+    bool wdt = esp_task_wdt_add(NULL) == ESP_OK;
     for (;;) {
+        if (wdt) esp_task_wdt_reset();
         int64_t now_ms = esp_timer_get_time() / 1000;
         if (s_has_button) button_step(now_ms);
         if (s_has_led) led_set(led_pattern(now_ms));

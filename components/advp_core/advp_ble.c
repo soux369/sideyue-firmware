@@ -14,6 +14,8 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_npl.h"
@@ -22,10 +24,14 @@
 
 static const char *TAG = "advp.ble";
 
+/* Guards link state shared with the HID worker and esp_timer tasks. */
+static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_mtu = 23;
 static bool s_reply_sub, s_status_sub, s_in_sub[REPORT_UNICODE + 1];
 static bool s_encrypted, s_bonded, s_peer_is_phone;
+static bool s_pair_active;
+static bool s_conn_params_requested;
 /* A refused central's bond, dropped once its link is down: dropped earlier, the subscriptions it still writes
  * would be stored again for a peer with no bond. */
 static bool s_unpair_on_disconnect;
@@ -34,10 +40,21 @@ static struct ble_npl_callout s_untrusted_timer;
 static advp_pair_t s_pair;
 static uint16_t s_pair_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_pair_mtu = 23;
-static bool s_pair_sub;
+static uint16_t s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
 static struct ble_npl_callout s_pair_timer;
 static struct ble_npl_callout s_pair_rx_timer;
 static struct ble_npl_callout s_pair_tx_timer;
+static bool s_pair_rx_inflight;
+
+#define REPLY_QUEUE_DEPTH 8
+#define REPLY_LINE_MAX 128
+static portMUX_TYPE s_reply_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_reply_q[REPLY_QUEUE_DEPTH][REPLY_LINE_MAX];
+static uint8_t s_reply_head, s_reply_count;
+static bool s_reply_ev_pending;
+static struct ble_npl_event s_reply_ev;
+
+static void reply_schedule_host(void);
 static void pair_rx_queue_clear(void);
 static void pair_tx_queue_clear(void);
 static bool pair_tx_enqueue(const uint8_t *data, size_t len);
@@ -63,17 +80,41 @@ static void refuse(const struct ble_gap_conn_desc *d)
     ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
+static bool advp_trusted_locked(uint16_t conn)
+{
+    return conn == s_conn && conn != BLE_HS_CONN_HANDLE_NONE && s_encrypted && s_bonded && s_peer_is_phone;
+}
+
 static void note_peer(void)
 {
+    uint16_t conn;
+    bool sub;
+    taskENTER_CRITICAL(&s_link_lock);
+    conn = s_conn;
+    sub = s_reply_sub || s_status_sub || s_in_sub[REPORT_MOUSE];
+    taskEXIT_CRITICAL(&s_link_lock);
+
     struct ble_gap_conn_desc d;
-    s_encrypted = s_bonded = s_peer_is_phone = false;
-    if (s_conn == BLE_HS_CONN_HANDLE_NONE || ble_gap_conn_find(s_conn, &d) != 0) return;
-    s_encrypted = d.sec_state.encrypted;
-    s_bonded = d.sec_state.bonded;
-    if (!s_encrypted || !s_bonded) return;
-    advp_peer_t peer = advp_trust_peer(&d.peer_id_addr, s_reply_sub || s_status_sub || s_in_sub[REPORT_MOUSE]);
-    s_peer_is_phone = peer == ADVP_PEER_PHONE || peer == ADVP_PEER_ENROLLED;
-    if (peer == ADVP_PEER_REFUSED) refuse(&d);
+    bool enc = false, bonded = false, is_phone = false;
+    advp_peer_t peer = ADVP_PEER_STRANGER;
+    if (conn != BLE_HS_CONN_HANDLE_NONE && ble_gap_conn_find(conn, &d) == 0) {
+        enc = d.sec_state.encrypted;
+        bonded = d.sec_state.bonded;
+        if (enc && bonded) {
+            peer = advp_trust_peer(&d.peer_id_addr, sub);
+            is_phone = peer == ADVP_PEER_PHONE || peer == ADVP_PEER_ENROLLED;
+        }
+    }
+
+    taskENTER_CRITICAL(&s_link_lock);
+    if (s_conn == conn) {
+        s_encrypted = enc;
+        s_bonded = bonded;
+        s_peer_is_phone = is_phone;
+    }
+    taskEXIT_CRITICAL(&s_link_lock);
+
+    if (enc && bonded && peer == ADVP_PEER_REFUSED) refuse(&d);
 }
 
 static void check_untrusted_link(struct ble_npl_event *ev)
@@ -92,18 +133,45 @@ static void check_untrusted_link(struct ble_npl_event *ev)
 
 bool advp_trusted(uint16_t conn)
 {
-    return conn == s_conn && conn != BLE_HS_CONN_HANDLE_NONE && s_encrypted && s_bonded && s_peer_is_phone;
+    taskENTER_CRITICAL(&s_link_lock);
+    bool ok = advp_trusted_locked(conn);
+    taskEXIT_CRITICAL(&s_link_lock);
+    return ok;
 }
 
 void advp_link(advp_link_t *out)
 {
+    taskENTER_CRITICAL(&s_link_lock);
+    bool trusted = advp_trusted_locked(s_conn);
     out->connected = s_conn != BLE_HS_CONN_HANDLE_NONE;
     out->encrypted = s_encrypted;
     out->bonded = s_bonded;
-    out->app = advp_trusted(s_conn) && s_reply_sub;
-    out->hid = advp_trusted(s_conn) && s_in_sub[REPORT_MOUSE];
-    out->unicode = advp_trusted(s_conn) && s_in_sub[REPORT_UNICODE];
+    out->app = trusted && s_reply_sub;
+    out->hid = trusted && s_in_sub[REPORT_MOUSE];
+    out->keyboard = trusted && s_in_sub[REPORT_KEYBOARD];
+    out->consumer = trusted && s_in_sub[REPORT_CONSUMER];
+    out->touch = trusted && s_in_sub[REPORT_TOUCH];
+    out->unicode = trusted && s_in_sub[REPORT_UNICODE];
     out->mtu = s_mtu;
+    taskEXIT_CRITICAL(&s_link_lock);
+}
+
+static void request_low_latency_params(uint16_t conn)
+{
+    if (conn == BLE_HS_CONN_HANDLE_NONE || s_conn_params_requested) return;
+    s_conn_params_requested = true;
+    /* Apple Accessory Design Guidelines compliant low-latency HID parameters:
+     * 15-30 ms connection interval, 0 slave latency, 4000 ms supervision timeout. */
+    struct ble_gap_upd_params upd = {
+        .itvl_min = 12,
+        .itvl_max = 24,
+        .latency = 0,
+        .supervision_timeout = 400,
+        .min_ce_len = 0,
+        .max_ce_len = 0,
+    };
+    int rc = ble_gap_update_params(conn, &upd);
+    if (rc != 0) ESP_LOGW(TAG, "conn param update request failed: conn=%u rc=%d", conn, rc);
 }
 
 /* ---- Notifications ---- */
@@ -145,19 +213,104 @@ static bool notify_conn(uint16_t conn, uint16_t mtu, uint16_t handle, const void
     return true;
 }
 
-static bool notify(uint16_t handle, const void *data, size_t len)
+static bool notify_reply_direct(const char *line)
 {
-    return notify_conn(s_conn, s_mtu, handle, data, len);
+    uint16_t conn, mtu;
+    bool ok;
+    taskENTER_CRITICAL(&s_link_lock);
+    conn = s_conn;
+    mtu = s_mtu;
+    ok = advp_trusted_locked(conn) && s_reply_sub;
+    taskEXIT_CRITICAL(&s_link_lock);
+    return ok && notify_conn(conn, mtu, advp_handles.reply, line, strlen(line));
+}
+
+static void reply_schedule_host(void)
+{
+    bool post = false;
+    taskENTER_CRITICAL(&s_reply_lock);
+    if (s_reply_count > 0 && !s_reply_ev_pending) {
+        s_reply_ev_pending = true;
+        post = true;
+    }
+    taskEXIT_CRITICAL(&s_reply_lock);
+    if (post) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_reply_ev);
+}
+
+static void reply_queue_clear(void)
+{
+    taskENTER_CRITICAL(&s_reply_lock);
+    s_reply_head = s_reply_count = 0;
+    taskEXIT_CRITICAL(&s_reply_lock);
+}
+
+bool advp_post_reply_line(const char *line)
+{
+    if (!line) return false;
+    size_t len = strlen(line);
+    if (len >= REPLY_LINE_MAX) return false;
+    bool queued = false;
+    bool post = false;
+    taskENTER_CRITICAL(&s_reply_lock);
+    if (s_reply_count < REPLY_QUEUE_DEPTH) {
+        uint8_t tail = (uint8_t)((s_reply_head + s_reply_count) % REPLY_QUEUE_DEPTH);
+        memcpy(s_reply_q[tail], line, len + 1);
+        s_reply_count++;
+        queued = true;
+        if (!s_reply_ev_pending) {
+            s_reply_ev_pending = true;
+            post = true;
+        }
+    }
+    taskEXIT_CRITICAL(&s_reply_lock);
+    if (post) ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_reply_ev);
+    return queued;
+}
+
+static void reply_drain(struct ble_npl_event *ev)
+{
+    (void)ev;
+    taskENTER_CRITICAL(&s_reply_lock);
+    s_reply_ev_pending = false;
+    taskEXIT_CRITICAL(&s_reply_lock);
+
+    for (;;) {
+        if (s_pair_rx_inflight) return;
+        char buf[REPLY_LINE_MAX];
+        bool have = false;
+        taskENTER_CRITICAL(&s_reply_lock);
+        if (s_reply_count > 0) {
+            memcpy(buf, s_reply_q[s_reply_head], sizeof(buf));
+            s_reply_head = (uint8_t)((s_reply_head + 1) % REPLY_QUEUE_DEPTH);
+            s_reply_count--;
+            have = true;
+        }
+        taskEXIT_CRITICAL(&s_reply_lock);
+        if (!have) break;
+        if (!notify_reply_direct(buf)) {
+            ESP_LOGW(TAG, "queued reply notify failed (len=%zu)", strlen(buf));
+        }
+    }
 }
 
 bool advp_notify_line(const char *line)
 {
-    return advp_trusted(s_conn) && s_reply_sub && notify(advp_handles.reply, line, strlen(line));
+    /* Serialize with any in-flight pair_rx notify so its NOTIFY_TX is never
+     * misattributed to a command/state reply on the shared reply handle. */
+    if (s_pair_rx_inflight) return advp_post_reply_line(line);
+    return notify_reply_direct(line);
 }
 
 static bool hid_send(uint8_t report, const void *data, size_t len)
 {
-    return advp_trusted(s_conn) && s_in_sub[report] && notify(advp_handles.input[report], data, len);
+    uint16_t conn, mtu;
+    bool ok;
+    taskENTER_CRITICAL(&s_link_lock);
+    conn = s_conn;
+    mtu = s_mtu;
+    ok = advp_trusted_locked(conn) && s_in_sub[report];
+    taskEXIT_CRITICAL(&s_link_lock);
+    return ok && notify_conn(conn, mtu, advp_handles.input[report], data, len);
 }
 
 bool advp_hid_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel, int8_t pan)
@@ -198,9 +351,19 @@ bool advp_hid_unicode(uint16_t unit)
 
 /* ---- Pairing relay: opaque chunk bridge between setup GATT and AdvLink ---- */
 
+static void set_pair_active(bool active)
+{
+    taskENTER_CRITICAL(&s_link_lock);
+    s_pair_active = active;
+    taskEXIT_CRITICAL(&s_link_lock);
+}
+
 bool advp_pair_is_active(void)
 {
-    return advp_pair_active(&s_pair);
+    taskENTER_CRITICAL(&s_link_lock);
+    bool active = s_pair_active;
+    taskEXIT_CRITICAL(&s_link_lock);
+    return active;
 }
 
 bool advp_is_pair_conn(uint16_t conn_handle)
@@ -234,11 +397,15 @@ static void pair_stop_internal(bool notify_app)
     pair_rx_queue_clear();
     pair_tx_queue_clear();
     bool was_active = advp_pair_stop(&s_pair);
+    set_pair_active(false);
     uint16_t pconn = s_pair_conn;
     s_pair_conn = BLE_HS_CONN_HANDLE_NONE;
     s_pair_mtu = 23;
-    /* s_pair_sub is NOT cleared here: bonded CCCD persists in NimBLE and no new
-     * SUBSCRIBE event fires on retry, so clearing would reject all TX. */
+    if (pconn != BLE_HS_CONN_HANDLE_NONE && pconn != s_conn && s_pair_sub_conn == pconn) {
+        s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
+    }
+    /* Keep s_pair_sub_conn when it belongs to s_conn so a same-link retry still works;
+     * DISCONNECT clears it if that link drops. */
     if (!was_active) return;
     ESP_LOGI(TAG, "pair stop: notify_app=%d prev_pair_conn=%u", notify_app, pconn);
     advp_pair_adv_stop();
@@ -274,6 +441,7 @@ bool advp_pair_handle_line(const char *line)
             ESP_LOGI(TAG, "pair cmd: start (s_conn=%u mtu=%u)", s_conn, s_mtu);
             pair_stop_internal(false);
             advp_pair_start(&s_pair, esp_timer_get_time());
+            set_pair_active(true);
             ble_npl_callout_reset(&s_pair_timer, ble_npl_time_ms_to_ticks32(ADVP_PAIR_TIMEOUT_S * 1000));
             if (advp_pair_adv_start()) {
                 ESP_LOGI(TAG, "pair relay advertising started");
@@ -291,9 +459,9 @@ bool advp_pair_handle_line(const char *line)
             break;
         case ADVP_PAIR_CMD_TX:
             if (!advp_pair_active(&s_pair) || s_pair_conn == BLE_HS_CONN_HANDLE_NONE ||
-                !s_pair_sub) {
-                ESP_LOGW(TAG, "pair tx rejected: len=%zu active=%d pair_conn=%u sub=%d",
-                         cmd.data_len, advp_pair_active(&s_pair), s_pair_conn, s_pair_sub);
+                s_pair_sub_conn != s_pair_conn) {
+                ESP_LOGW(TAG, "pair tx rejected: len=%zu active=%d pair_conn=%u sub_conn=%u",
+                         cmd.data_len, advp_pair_active(&s_pair), s_pair_conn, s_pair_sub_conn);
                 ok = false;
                 err = "pair tx not subscribed";
             } else {
@@ -370,7 +538,7 @@ static void pair_tx_drain(struct ble_npl_event *ev)
             ble_npl_callout_reset(&s_pair_tx_timer, ble_npl_time_ms_to_ticks32(PAIR_TX_PACE_MS));
         return;
     }
-    if (s_pair_conn == BLE_HS_CONN_HANDLE_NONE || !s_pair_sub) return;
+    if (s_pair_conn == BLE_HS_CONN_HANDLE_NONE || s_pair_sub_conn != s_pair_conn) return;
     uint16_t len = s_pair_tx_q[s_pair_tx_head].len;
     uint16_t mtu = conn_mtu(s_pair_conn, s_pair_mtu);
     s_pair_tx_inflight = true;
@@ -460,7 +628,6 @@ static void pair_tx_queue_clear(void)
 #define PAIR_RX_PACE_MS 300
 static struct { uint16_t len; uint8_t data[ADVP_PAIR_MAX_CHUNK]; } s_pair_rx_q[PAIR_RX_QUEUE_DEPTH];
 static uint8_t s_pair_rx_head, s_pair_rx_count, s_pair_rx_retries;
-static bool s_pair_rx_inflight;
 static size_t s_pair_rx_off, s_pair_rx_chunk;
 
 static void pair_rx_advance(void)
@@ -502,6 +669,7 @@ static void pair_rx_on_notify_tx(int status)
         pair_rx_advance();
         pair_rx_schedule(PAIR_RX_PACE_MS);
     }
+    reply_schedule_host();
 }
 
 static void pair_rx_drain(struct ble_npl_event *ev)
@@ -516,6 +684,7 @@ static void pair_rx_drain(struct ble_npl_event *ev)
         s_pair_rx_inflight = false;
         pair_rx_advance();
         pair_rx_schedule(PAIR_RX_PACE_MS);
+        reply_schedule_host();
         return;
     }
     uint16_t len = s_pair_rx_q[s_pair_rx_head].len;
@@ -544,10 +713,11 @@ static void pair_rx_drain(struct ble_npl_event *ev)
     int n = advp_pair_format_rx_part(data + s_pair_rx_off, chunk, more, json, sizeof(json));
     s_pair_rx_chunk = chunk;
     s_pair_rx_inflight = true;
-    bool ok = n > 0 && advp_notify_line(json);
+    bool ok = n > 0 && notify_reply_direct(json);
     advp_pair_zero(json, sizeof(json));
     if (!ok) {
         s_pair_rx_inflight = false;
+        reply_schedule_host();
         if (s_pair_rx_retries < 40) {
             ESP_LOGW(TAG, "pair rx->app failed: raw_len=%u chunk=%zu json_len=%d q=%u retry=%u mtu=%u",
                      len, chunk, n, s_pair_rx_count, s_pair_rx_retries, mtu);
@@ -590,6 +760,7 @@ static void pair_rx_queue_clear(void)
     s_pair_rx_head = s_pair_rx_count = s_pair_rx_retries = 0;
     s_pair_rx_inflight = false;
     s_pair_rx_off = s_pair_rx_chunk = 0;
+    reply_schedule_host();
 }
 
 bool advp_pair_on_rx(uint16_t conn, const uint8_t *data, size_t len)
@@ -601,9 +772,10 @@ bool advp_pair_on_rx(uint16_t conn, const uint8_t *data, size_t len)
     if (s_pair_conn == BLE_HS_CONN_HANDLE_NONE) {
         s_pair_conn = conn;
         s_pair_mtu = conn_mtu(conn, (conn == s_conn) ? s_mtu : 23);
-        ESP_LOGI(TAG, "pair rx bound conn=%u mtu=%u (pair_tx_sub=%d)",
-                 s_pair_conn, s_pair_mtu, s_pair_sub);
-        if (s_pair_sub) {
+        bool sub_ok = (s_pair_sub_conn == s_pair_conn);
+        ESP_LOGI(TAG, "pair rx bound conn=%u mtu=%u (pair_tx_sub=%d sub_conn=%u)",
+                 s_pair_conn, s_pair_mtu, sub_ok, s_pair_sub_conn);
+        if (sub_ok) {
             if (advp_pair_on_subscribe(&s_pair, true)) pair_notify_state(ADVP_PAIR_STATE_SUBSCRIBED);
         }
     } else if (conn != s_pair_conn) {
@@ -637,7 +809,7 @@ int advp_status_now(char *out, size_t cap)
         .job = advp_status_job(),
         .up_ms = esp_timer_get_time() / 1000,
         .hid = link.hid,
-        .mtu = s_mtu,
+        .mtu = link.mtu,
     };
     return advp_status_json(&s, out, cap);
 }
@@ -647,10 +819,17 @@ static void every_second(void *arg)
     (void)arg;
     advp_job_tick();
     /* ペアリング中継中は1秒ごとのstatus notifyを止め、中継notifyと競合させない */
-    if (advp_trusted(s_conn) && s_status_sub && !advp_pair_active(&s_pair)) {
+    uint16_t conn, mtu;
+    bool send;
+    taskENTER_CRITICAL(&s_link_lock);
+    conn = s_conn;
+    mtu = s_mtu;
+    send = advp_trusted_locked(conn) && s_status_sub && !s_pair_active;
+    taskEXIT_CRITICAL(&s_link_lock);
+    if (send) {
         char json[ADVP_STATUS_MAX];
         int n = advp_status_now(json, sizeof(json));
-        if (n > 0 && n < (int)sizeof(json)) notify(advp_handles.status, json, (size_t)n);
+        if (n > 0 && n < (int)sizeof(json)) notify_conn(conn, mtu, advp_handles.status, json, (size_t)n);
     }
 }
 
@@ -665,8 +844,10 @@ void advp_configure_host(void)
     ble_hs_cfg.sm_our_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_npl_callout_init(&s_untrusted_timer, nimble_port_get_dflt_eventq(), check_untrusted_link, NULL);
-    s_pair_sub = false;
+    s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
     advp_pair_init(&s_pair);
+    set_pair_active(false);
+    ble_npl_event_init(&s_reply_ev, reply_drain, NULL);
     ble_npl_callout_init(&s_pair_timer, nimble_port_get_dflt_eventq(), check_pair_timeout, NULL);
     ble_npl_callout_init(&s_pair_rx_timer, nimble_port_get_dflt_eventq(), pair_rx_drain, NULL);
     ble_npl_callout_init(&s_pair_tx_timer, nimble_port_get_dflt_eventq(), pair_tx_drain, NULL);
@@ -680,8 +861,33 @@ void advp_configure_host(void)
 
 static void forget_link_state(void)
 {
+    taskENTER_CRITICAL(&s_link_lock);
     s_reply_sub = s_status_sub = false;
     memset(s_in_sub, 0, sizeof(s_in_sub));
+    taskEXIT_CRITICAL(&s_link_lock);
+}
+
+void advp_on_host_reset(void)
+{
+    ble_npl_callout_stop(&s_untrusted_timer);
+    ble_npl_callout_stop(&s_pair_timer);
+    reply_queue_clear();
+    pair_rx_queue_clear();
+    pair_tx_queue_clear();
+    advp_pair_stop(&s_pair);
+    taskENTER_CRITICAL(&s_link_lock);
+    s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_mtu = 23;
+    s_encrypted = s_bonded = s_peer_is_phone = false;
+    s_pair_active = false;
+    taskEXIT_CRITICAL(&s_link_lock);
+    s_pair_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_pair_mtu = 23;
+    s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_conn_params_requested = false;
+    s_unpair_on_disconnect = false;
+    forget_link_state();
+    advp_cmd_on_disconnect();
 }
 
 /* Phone link on s_conn; an optional unbonded setup link may share s_conn or use s_pair_conn while pairing is active. */
@@ -693,8 +899,12 @@ int advp_gap_event(struct ble_gap_event *ev)
                  ev->connect.status, ev->connect.conn_handle, s_conn, advp_pair_active(&s_pair), s_pair_conn);
         if (ev->connect.status == 0) {
             if (s_conn == BLE_HS_CONN_HANDLE_NONE) {
+                uint16_t mtu = conn_mtu(ev->connect.conn_handle, 23);
+                taskENTER_CRITICAL(&s_link_lock);
                 s_conn = ev->connect.conn_handle;
-                s_mtu = conn_mtu(s_conn, 23);
+                s_mtu = mtu;
+                taskEXIT_CRITICAL(&s_link_lock);
+                s_conn_params_requested = false;
                 forget_link_state();
                 note_peer();
                 ble_npl_callout_reset(&s_untrusted_timer, ble_npl_time_ms_to_ticks32(ADVP_UNTRUSTED_LINK_S * 1000));
@@ -715,13 +925,18 @@ int advp_gap_event(struct ble_gap_event *ev)
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "GAP disconnect: conn=%u reason=0x%x (s_conn=%u pair_conn=%u)",
                  ev->disconnect.conn.conn_handle, ev->disconnect.reason, s_conn, s_pair_conn);
-        if (ev->disconnect.conn.conn_handle == s_pair_conn) s_pair_sub = false;
+        if (ev->disconnect.conn.conn_handle == s_pair_sub_conn) s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
         if (ev->disconnect.conn.conn_handle == s_conn) {
+            reply_queue_clear();
             pair_stop_internal(false);
+            taskENTER_CRITICAL(&s_link_lock);
             s_conn = BLE_HS_CONN_HANDLE_NONE;
+            taskEXIT_CRITICAL(&s_link_lock);
+            s_conn_params_requested = false;
             ble_npl_callout_stop(&s_untrusted_timer);
             forget_link_state();
             note_peer();
+            advp_cmd_on_disconnect();
             if (s_unpair_on_disconnect) {
                 s_unpair_on_disconnect = false;
                 ble_gap_unpair(&s_unpair_addr);
@@ -751,8 +966,23 @@ int advp_gap_event(struct ble_gap_event *ev)
                  ev->enc_change.conn_handle, ev->enc_change.status, s_conn, s_pair_conn);
         if (ev->enc_change.conn_handle != s_conn) break;
         note_peer();
-        if (advp_trusted(s_conn) && s_reply_sub) advp_job_link_ready();
+        if (advp_trusted(s_conn)) {
+            request_low_latency_params(s_conn);
+            taskENTER_CRITICAL(&s_link_lock);
+            bool rsub = s_reply_sub;
+            taskEXIT_CRITICAL(&s_link_lock);
+            if (rsub) advp_job_link_ready();
+        }
         break;
+    case BLE_GAP_EVENT_CONN_UPDATE: {
+        struct ble_gap_conn_desc d;
+        if (ble_gap_conn_find(ev->conn_update.conn_handle, &d) == 0) {
+            ESP_LOGI(TAG, "GAP conn_update: conn=%u status=%d itvl=%u(%.2fms) lat=%u sup=%ums",
+                     ev->conn_update.conn_handle, ev->conn_update.status,
+                     d.conn_itvl, d.conn_itvl * 1.25f, d.conn_latency, d.supervision_timeout * 10);
+        }
+        break;
+    }
     case BLE_GAP_EVENT_NOTIFY_TX:
         if (ev->notify_tx.status != 0 || ev->notify_tx.attr_handle == advp_handles.pair_tx) {
             ESP_LOGI(TAG, "GAP notify_tx: conn=%u attr=%u status=%d indication=%u",
@@ -770,16 +1000,22 @@ int advp_gap_event(struct ble_gap_event *ev)
         ESP_LOGI(TAG, "GAP mtu: conn=%u mtu=%u (s_conn=%u pair_conn=%u)",
                  ev->mtu.conn_handle, ev->mtu.value, s_conn, s_pair_conn);
         if (ev->mtu.conn_handle == s_conn) {
+            taskENTER_CRITICAL(&s_link_lock);
             s_mtu = ev->mtu.value;
-            if (s_pair_conn == s_conn) s_pair_mtu = s_mtu;
+            taskEXIT_CRITICAL(&s_link_lock);
+            if (s_pair_conn == s_conn) s_pair_mtu = ev->mtu.value;
         } else if (ev->mtu.conn_handle == s_pair_conn) {
             s_pair_mtu = ev->mtu.value;
         }
         break;
     case BLE_GAP_EVENT_SUBSCRIBE:
         if (ev->subscribe.attr_handle == advp_handles.pair_tx) {
-            if (s_pair_conn == BLE_HS_CONN_HANDLE_NONE || ev->subscribe.conn_handle == s_pair_conn)
-                s_pair_sub = ev->subscribe.cur_notify;
+            if (ev->subscribe.cur_notify) {
+                if (s_pair_conn == BLE_HS_CONN_HANDLE_NONE || ev->subscribe.conn_handle == s_pair_conn)
+                    s_pair_sub_conn = ev->subscribe.conn_handle;
+            } else if (s_pair_sub_conn == ev->subscribe.conn_handle) {
+                s_pair_sub_conn = BLE_HS_CONN_HANDLE_NONE;
+            }
             ESP_LOGI(TAG, "pair CCCD subscribe: conn=%u attr=%u cur_notify=%u cur_indicate=%u reason=%u (active=%d pair_conn=%u)",
                      ev->subscribe.conn_handle, ev->subscribe.attr_handle,
                      ev->subscribe.cur_notify, ev->subscribe.cur_indicate, ev->subscribe.reason,
@@ -808,16 +1044,32 @@ int advp_gap_event(struct ble_gap_event *ev)
                      ev->subscribe.conn_handle, ev->subscribe.attr_handle, ev->subscribe.cur_notify);
             break;
         }
+        if (ev->subscribe.cur_notify && ev->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_WRITE) {
+            struct ble_gap_conn_desc d;
+            if (ble_gap_conn_find(ev->subscribe.conn_handle, &d) != 0 || !d.sec_state.encrypted) {
+                ESP_LOGW(TAG, "unencrypted CCCD subscribe ignored: conn=%u attr=%u",
+                         ev->subscribe.conn_handle, ev->subscribe.attr_handle);
+                break;
+            }
+        }
         ESP_LOGI(TAG, "hid/link CCCD subscribe: conn=%u attr=%u cur_notify=%u cur_indicate=%u reason=%u",
                  ev->subscribe.conn_handle, ev->subscribe.attr_handle,
                  ev->subscribe.cur_notify, ev->subscribe.cur_indicate, ev->subscribe.reason);
+        taskENTER_CRITICAL(&s_link_lock);
         if (ev->subscribe.attr_handle == advp_handles.reply) s_reply_sub = ev->subscribe.cur_notify;
         if (ev->subscribe.attr_handle == advp_handles.status) s_status_sub = ev->subscribe.cur_notify;
         for (int id = REPORT_MOUSE; id <= REPORT_UNICODE; id++) {
             if (ev->subscribe.attr_handle == advp_handles.input[id]) s_in_sub[id] = ev->subscribe.cur_notify;
         }
+        taskEXIT_CRITICAL(&s_link_lock);
         note_peer();
-        if (advp_trusted(s_conn) && s_reply_sub) advp_job_link_ready();
+        if (advp_trusted(s_conn)) {
+            request_low_latency_params(s_conn);
+            taskENTER_CRITICAL(&s_link_lock);
+            bool rsub = s_reply_sub;
+            taskEXIT_CRITICAL(&s_link_lock);
+            if (rsub) advp_job_link_ready();
+        }
         break;
     default:
         break;

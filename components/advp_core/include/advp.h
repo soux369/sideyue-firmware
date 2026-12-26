@@ -28,6 +28,8 @@ bool advp_pair_is_active(void);
 bool advp_is_pair_conn(uint16_t conn_handle);
 /* After nimble_port_init(), before the host syncs: bonding keys, the HID worker and the timers. */
 void advp_configure_host(void);
+/* Called from ble_hs_cfg.reset_cb so stale handles, timers and queues are cleared on controller reset. */
+void advp_on_host_reset(void);
 /* Every GAP event of the host's callback. */
 int advp_gap_event(struct ble_gap_event *event);
 /* ble_hs_cfg.store_status_cb: when the bond store is full, it drops only a bond the enrolment rules can spare. */
@@ -39,6 +41,9 @@ typedef struct {
     bool connected, encrypted, bonded;
     bool app;            /* the app subscribed to replies on a trusted link */
     bool hid;            /* the phone's HID host takes the mouse report */
+    bool keyboard;       /* the phone's HID host takes the keyboard report */
+    bool consumer;       /* the phone's HID host takes the consumer control report */
+    bool touch;          /* the phone's HID host takes the digitizer touch report */
     bool unicode;        /* the phone's HID host takes the Unicode (0x10) report */
     uint16_t mtu;
 } advp_link_t;
@@ -46,6 +51,8 @@ typedef struct {
 void advp_link(advp_link_t *out);
 /* One line to the app on the reply characteristic. False when it does not fit the link or nobody listens. */
 bool advp_notify_line(const char *line);
+/* Any task. Queues one reply line for transmission on the NimBLE host task, serialized with pair_rx. */
+bool advp_post_reply_line(const char *line);
 
 /* ---- Enrolment: which bonded phones may drive (advp_enroll.h holds the rules, advp_trust.c applies them) ----
  * A central that bonds when it can't enrol loses its bond and its link at once. A link that is not an enrolled
@@ -57,6 +64,8 @@ bool advp_notify_line(const char *line);
 /* Any task. Opens the window for a new phone for at most ADVP_ENROLL_MAX_S; returns the seconds opened. */
 unsigned advp_enroll_open(unsigned seconds);
 unsigned advp_enroll_left(void);
+/* True when no phone is enrolled yet or the enrolment window is open. */
+bool advp_trust_enrolment_possible(void);
 /* Any task, once the host runs: forgets every bond and enrolled phone, then restarts. */
 void advp_forget_all(void);
 

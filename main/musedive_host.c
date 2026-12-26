@@ -37,8 +37,14 @@ static void notify_pair_gatt_changed(void)
 }
 
 /* Flags, HID 0x1812, the AdvLink UUID and the appearance take 29 of the 31 bytes; the name goes in the scan
- * response. Static UUID structs keep pointers valid across re-advertise calls. */
-static void advertise(void)
+ * response. Static UUID structs keep pointers valid across re-advertise calls.
+ * Two-stage cadence: fast (20-30 ms) for 30 s after boot/disconnect for rapid iOS reconnection, then
+ * power-saving (152.5-211.25 ms, Apple guideline values) indefinitely via BLE_GAP_EVENT_ADV_COMPLETE. */
+#define ADV_FAST_DURATION_MS 30000
+#define ADV_SLOW_ITVL_MIN 244 /* 152.5 ms (units of 0.625 ms) */
+#define ADV_SLOW_ITVL_MAX 338 /* 211.25 ms (units of 0.625 ms) */
+
+static void advertise(bool fast)
 {
     static const ble_uuid16_t hid = BLE_UUID16_INIT(0x1812);
     static ble_uuid128_t svc = { .u.type = BLE_UUID_TYPE_128 };
@@ -61,8 +67,14 @@ static void advertise(void)
     rsp.name_is_complete = 1;
     if (rc == 0) rc = ble_gap_adv_rsp_set_fields(&rsp);
 
-    struct ble_gap_adv_params params = { .conn_mode = BLE_GAP_CONN_MODE_UND, .disc_mode = BLE_GAP_DISC_MODE_GEN };
-    if (rc == 0) rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &params, gap_event, NULL);
+    struct ble_gap_adv_params params = {
+        .conn_mode = BLE_GAP_CONN_MODE_UND,
+        .disc_mode = BLE_GAP_DISC_MODE_GEN,
+        .itvl_min = fast ? BLE_GAP_ADV_ITVL_MS(20) : ADV_SLOW_ITVL_MIN,
+        .itvl_max = fast ? BLE_GAP_ADV_ITVL_MS(30) : ADV_SLOW_ITVL_MAX,
+    };
+    int32_t duration = fast ? ADV_FAST_DURATION_MS : BLE_HS_FOREVER;
+    if (rc == 0) rc = ble_gap_adv_start(s_own_addr_type, NULL, duration, &params, gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) ESP_LOGE(TAG, "advertising failed: %d", rc);
 }
 
@@ -127,15 +139,20 @@ void advp_pair_adv_stop(void)
     advp_link(&link);
     ESP_LOGI(TAG, "pair advertising stopped: was_active=%d stop_rc=%d hid_connected=%d",
              was_active, stop_rc, link.connected);
-    if (!link.connected) advertise();
+    if (!link.connected) advertise(true);
 }
 
 static int gap_event(struct ble_gap_event *ev, void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "GAP ev: type=%d", ev->type);
+    /* Avoid serial-logging every HID/reply NOTIFY_TX in the host task, which stalls ACL pacing. */
+    if (ev->type != BLE_GAP_EVENT_NOTIFY_TX) ESP_LOGI(TAG, "GAP ev: type=%d", ev->type);
     if (ev->type == BLE_GAP_EVENT_REPEAT_PAIRING) {
         if (advp_is_pair_conn(ev->repeat_pairing.conn_handle)) return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        if (!advp_trust_enrolment_possible()) {
+            ESP_LOGW(TAG, "repeat pairing rejected: enrolment window closed");
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
+        }
         /* The phone forgot the board ("Forget This Device") and pairs again: drop the old bond, take the new. */
         struct ble_gap_conn_desc d;
         if (ble_gap_conn_find(ev->repeat_pairing.conn_handle, &d) == 0) ble_store_util_delete_peer(&d.peer_id_addr);
@@ -145,7 +162,11 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
     if (ev->type == BLE_GAP_EVENT_DISCONNECT || (ev->type == BLE_GAP_EVENT_CONNECT && ev->connect.status != 0)) {
         advp_link_t link;
         advp_link(&link);
-        if (!link.connected) advertise();
+        if (!link.connected) advertise(true);
+    } else if (ev->type == BLE_GAP_EVENT_ADV_COMPLETE) {
+        advp_link_t link;
+        advp_link(&link);
+        if (!link.connected && !advp_pair_is_active()) advertise(false);
     }
     return rc;
 }
@@ -166,12 +187,13 @@ static void on_sync(void)
     }
     ESP_LOGI(TAG, "BLE synced: own_addr_type=%u", s_own_addr_type);
     notify_pair_gatt_changed();
-    advertise();
+    advertise(true);
 }
 
 static void on_reset(int reason)
 {
     ESP_LOGW(TAG, "host reset: %d", reason);
+    advp_on_host_reset();
 }
 
 static void host_task(void *arg)
