@@ -525,9 +525,10 @@ static void run(const char *line, char *reply, size_t cap)
                 break;
             }
             delay_ms(STEP_MS);
-            s_modifiers = 0;
-            s_keys[0] = 0;
+            s_keys[0] = 0;   /* key lifts before Shift, never the other way round */
             keyboard();
+            s_modifiers = 0;
+            if (shift) keyboard();
             delay_ms(STEP_MS);
         }
         if (typed < total) {
