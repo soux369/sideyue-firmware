@@ -52,6 +52,29 @@ int main(void)
     advp_status_t empty = { 0 };
     n = advp_status_json(&empty, out, sizeof(out));
     CHECK(n > 0 && strstr(out, "\"board\":\"\"") != NULL, "missing strings come out empty: %s", out);
+    CHECK(strstr(out, "\"bat\":") == NULL, "battery omitted when has_battery is false: %s", out);
+
+    advp_status_t with_bat = s;
+    with_bat.hid = true;
+    with_bat.has_battery = true;
+    with_bat.battery = 87;
+    n = advp_status_json(&with_bat, out, sizeof(out));
+    CHECK(n > 0 && n < ADVP_STATUS_MAX && strstr(out, ",\"bat\":87}") != NULL, "battery field present: %s", out);
+
+    advp_status_t worst_bat = worst;
+    worst_bat.has_battery = true;
+    worst_bat.battery = 100;
+    n = advp_status_json(&worst_bat, small, sizeof(small));
+    CHECK(n > 0 && n < (int)sizeof(small), "worst status with battery never overflows ADVP_STATUS_MAX: n=%d", n);
+    CHECK(small[n - 1] == '}' && small[n - 2] == '}', "worst status with battery still closes object: %s", small);
+
+    CHECK(advp_battery_percent_from_mv(0) == -1, "0 mV -> unavailable");
+    CHECK(advp_battery_percent_from_mv(-100) == -1, "negative mV -> unavailable");
+    CHECK(advp_battery_percent_from_mv(3200) == 0, "3200 mV -> 0%%");
+    CHECK(advp_battery_percent_from_mv(3300) == 0, "3300 mV -> 0%%");
+    CHECK(advp_battery_percent_from_mv(3700) == 35, "3700 mV -> 35%%");
+    CHECK(advp_battery_percent_from_mv(4200) == 100, "4200 mV -> 100%%");
+    CHECK(advp_battery_percent_from_mv(4350) == 100, "4350 mV -> 100%%");
 
     printf(failures ? "status: %d failure(s)\n" : "status: all cases pass\n", failures);
     return failures != 0;

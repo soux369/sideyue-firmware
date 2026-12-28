@@ -83,6 +83,8 @@ bool advp_hid_consumer(uint16_t usage);
 bool advp_hid_touch(bool tip, uint16_t x, uint16_t y);
 /* Dive Yue Unicode (Usage Page 0x10): one UTF-16 code unit; 0 releases. Surrogate halves go one after another. */
 bool advp_hid_unicode(uint16_t unit);
+/* Cumulative HID input notification TX counters from NimBLE BLE_GAP_EVENT_NOTIFY_TX (for drop detection). */
+void advp_hid_tx_stats(uint32_t *ok_out, uint32_t *fail_out);
 
 /* ---- Hooks with weak defaults, for what the board around the core knows ----
  * A component that overrides one must be linked in whole (WHOLE_ARCHIVE or referenced from main): the linker
@@ -98,6 +100,8 @@ bool advp_cmd_ext(const char *verb, const char *rest, char *reply, size_t cap);
 /* Start/stop MG-dive setup advertising (implemented by musedive_host.c). */
 bool advp_pair_adv_start(void);
 void advp_pair_adv_stop(void);
+/* Battery level percentage (0..100), or -1 when unavailable / USB-powered. */
+int advp_battery_percent(void);
 
 #ifdef __cplusplus
 }

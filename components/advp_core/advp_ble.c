@@ -28,7 +28,10 @@ static const char *TAG = "advp.ble";
 static portMUX_TYPE s_link_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_mtu = 23;
-static bool s_reply_sub, s_status_sub, s_in_sub[REPORT_UNICODE + 1];
+static bool s_reply_sub, s_status_sub, s_battery_sub, s_in_sub[REPORT_UNICODE + 1];
+static int s_last_bat_pct = -1;
+static uint16_t s_bat_tick;
+static uint32_t s_hid_tx_ok, s_hid_tx_fail;
 static bool s_encrypted, s_bonded, s_peer_is_phone;
 static bool s_pair_active;
 static bool s_conn_params_requested;
@@ -68,6 +71,15 @@ __attribute__((weak)) void advp_job_tick(void) {}
 __attribute__((weak)) void advp_job_link_ready(void) {}
 __attribute__((weak)) bool advp_pair_adv_start(void) { return false; }
 __attribute__((weak)) void advp_pair_adv_stop(void) {}
+__attribute__((weak)) int advp_battery_percent(void) { return -1; }
+
+void advp_hid_tx_stats(uint32_t *ok_out, uint32_t *fail_out)
+{
+    taskENTER_CRITICAL(&s_link_lock);
+    if (ok_out) *ok_out = s_hid_tx_ok;
+    if (fail_out) *fail_out = s_hid_tx_fail;
+    taskEXIT_CRITICAL(&s_link_lock);
+}
 
 /* ---- Who is on the link: only an enrolled phone gets reports and the command link ---- */
 
@@ -802,6 +814,8 @@ int advp_status_now(char *out, size_t cap)
 {
     advp_link_t link;
     advp_link(&link);
+    int bat = advp_battery_percent();
+    bool has_bat = (bat >= 0 && bat <= 100);
     advp_status_t s = {
         .fw = esp_app_get_description()->version,
         .board = advp_board_id(),
@@ -810,6 +824,8 @@ int advp_status_now(char *out, size_t cap)
         .up_ms = esp_timer_get_time() / 1000,
         .hid = link.hid,
         .mtu = link.mtu,
+        .has_battery = has_bat,
+        .battery = has_bat ? (uint8_t)bat : 0,
     };
     return advp_status_json(&s, out, cap);
 }
@@ -820,16 +836,30 @@ static void every_second(void *arg)
     advp_job_tick();
     /* ペアリング中継中は1秒ごとのstatus notifyを止め、中継notifyと競合させない */
     uint16_t conn, mtu;
-    bool send;
+    bool send, send_bat;
     taskENTER_CRITICAL(&s_link_lock);
     conn = s_conn;
     mtu = s_mtu;
     send = advp_trusted_locked(conn) && s_status_sub && !s_pair_active;
+    send_bat = advp_trusted_locked(conn) && s_battery_sub && !s_pair_active;
     taskEXIT_CRITICAL(&s_link_lock);
     if (send) {
         char json[ADVP_STATUS_MAX];
         int n = advp_status_now(json, sizeof(json));
         if (n > 0 && n < (int)sizeof(json)) notify_conn(conn, mtu, advp_handles.status, json, (size_t)n);
+    }
+    if (send_bat && advp_handles.battery) {
+        int bat = advp_battery_percent();
+        if (bat >= 0 && bat <= 100) {
+            s_bat_tick++;
+            if (bat != s_last_bat_pct || s_bat_tick >= 60) {
+                uint8_t val = (uint8_t)bat;
+                if (notify_conn(conn, mtu, advp_handles.battery, &val, 1)) {
+                    s_last_bat_pct = bat;
+                    s_bat_tick = 0;
+                }
+            }
+        }
     }
 }
 
@@ -862,9 +892,11 @@ void advp_configure_host(void)
 static void forget_link_state(void)
 {
     taskENTER_CRITICAL(&s_link_lock);
-    s_reply_sub = s_status_sub = false;
+    s_reply_sub = s_status_sub = s_battery_sub = false;
     memset(s_in_sub, 0, sizeof(s_in_sub));
     taskEXIT_CRITICAL(&s_link_lock);
+    s_last_bat_pct = -1;
+    s_bat_tick = 0;
 }
 
 void advp_on_host_reset(void)
@@ -995,6 +1027,17 @@ int advp_gap_event(struct ble_gap_event *ev)
         if (ev->notify_tx.attr_handle == advp_handles.reply &&
             ev->notify_tx.conn_handle == s_conn)
             pair_rx_on_notify_tx(ev->notify_tx.status);
+        if (ev->notify_tx.conn_handle == s_conn) {
+            for (int id = REPORT_MOUSE; id <= REPORT_UNICODE; id++) {
+                if (advp_handles.input[id] && ev->notify_tx.attr_handle == advp_handles.input[id]) {
+                    taskENTER_CRITICAL(&s_link_lock);
+                    if (ev->notify_tx.status == 0) s_hid_tx_ok++;
+                    else s_hid_tx_fail++;
+                    taskEXIT_CRITICAL(&s_link_lock);
+                    break;
+                }
+            }
+        }
         break;
     case BLE_GAP_EVENT_MTU:
         ESP_LOGI(TAG, "GAP mtu: conn=%u mtu=%u (s_conn=%u pair_conn=%u)",
@@ -1058,6 +1101,13 @@ int advp_gap_event(struct ble_gap_event *ev)
         taskENTER_CRITICAL(&s_link_lock);
         if (ev->subscribe.attr_handle == advp_handles.reply) s_reply_sub = ev->subscribe.cur_notify;
         if (ev->subscribe.attr_handle == advp_handles.status) s_status_sub = ev->subscribe.cur_notify;
+        if (advp_handles.battery && ev->subscribe.attr_handle == advp_handles.battery) {
+            s_battery_sub = ev->subscribe.cur_notify;
+            if (s_battery_sub) {
+                s_last_bat_pct = -1;
+                s_bat_tick = 60;
+            }
+        }
         for (int id = REPORT_MOUSE; id <= REPORT_UNICODE; id++) {
             if (ev->subscribe.attr_handle == advp_handles.input[id]) s_in_sub[id] = ev->subscribe.cur_notify;
         }

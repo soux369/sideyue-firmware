@@ -21,10 +21,15 @@ typedef struct {
     int64_t up_ms;
     bool hid;
     uint16_t mtu;
+    bool has_battery;    /* true when battery holds a valid 0..100% reading */
+    uint8_t battery;     /* 0..100 when has_battery is true */
 } advp_status_t;
 
 /* snprintf's result: the line is usable when 0 < result < cap. */
 int advp_status_json(const advp_status_t *s, char *out, size_t cap);
+
+/* Pure 1S LiPo voltage (mV) to percentage (0..100). Returns -1 when mv <= 0 (unavailable). */
+int advp_battery_percent_from_mv(int mv);
 
 #ifdef __cplusplus
 }

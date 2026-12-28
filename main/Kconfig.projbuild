@@ -28,4 +28,18 @@ menu "Dive Yue board"
         depends on MUSEDIVE_LED_GPIO != -1
         default n
 
+    config MUSEDIVE_BATTERY_ADC_GPIO
+        int "Battery voltage divider ADC GPIO (-1 for none / USB-powered)"
+        range -1 48
+        default -1
+        help
+            Optional ADC GPIO connected to a 1S LiPo battery through a voltage divider.
+            Set to -1 when powered over USB or when no divider is fitted.
+
+    config MUSEDIVE_BATTERY_DIVIDER_RATIO
+        int "Battery voltage divider ratio x100 (e.g. 200 for 1:2 divider)"
+        depends on MUSEDIVE_BATTERY_ADC_GPIO != -1
+        range 100 1000
+        default 200
+
 endmenu

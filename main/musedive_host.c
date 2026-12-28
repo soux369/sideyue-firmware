@@ -9,6 +9,7 @@
 #include "advp.h"
 #include "advp_pair.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -21,6 +22,7 @@ static const char *TAG = "musedive.host";
 void ble_store_config_init(void);
 
 static uint8_t s_own_addr_type;
+static int64_t s_last_disconnect_us;
 static int gap_event(struct ble_gap_event *ev, void *arg);
 
 static void notify_pair_gatt_changed(void)
@@ -38,11 +40,11 @@ static void notify_pair_gatt_changed(void)
 
 /* Flags, HID 0x1812, the AdvLink UUID and the appearance take 29 of the 31 bytes; the name goes in the scan
  * response. Static UUID structs keep pointers valid across re-advertise calls.
- * Two-stage cadence: fast (20-30 ms) for 30 s after boot/disconnect for rapid iOS reconnection, then
- * power-saving (152.5-211.25 ms, Apple guideline values) indefinitely via BLE_GAP_EVENT_ADV_COMPLETE. */
-#define ADV_FAST_DURATION_MS 30000
-#define ADV_SLOW_ITVL_MIN 244 /* 152.5 ms (units of 0.625 ms) */
-#define ADV_SLOW_ITVL_MAX 338 /* 211.25 ms (units of 0.625 ms) */
+ * Two-stage cadence: fast (20-30 ms) for 60 s after boot/disconnect for rapid iOS reconnection, then
+ * power-saving (100-152.5 ms) indefinitely via BLE_GAP_EVENT_ADV_COMPLETE. */
+#define ADV_FAST_DURATION_MS 60000
+#define ADV_SLOW_ITVL_MIN 160 /* 100.0 ms (units of 0.625 ms) */
+#define ADV_SLOW_ITVL_MAX 244 /* 152.5 ms (units of 0.625 ms) */
 
 static void advertise(bool fast)
 {
@@ -159,7 +161,13 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         return BLE_GAP_REPEAT_PAIRING_RETRY;
     }
     int rc = advp_gap_event(ev);
+    if (ev->type == BLE_GAP_EVENT_CONNECT && ev->connect.status == 0 && s_last_disconnect_us > 0) {
+        int64_t ms = (esp_timer_get_time() - s_last_disconnect_us) / 1000;
+        s_last_disconnect_us = 0;
+        ESP_LOGI(TAG, "BLE reconnected in %lld ms", (long long)ms);
+    }
     if (ev->type == BLE_GAP_EVENT_DISCONNECT || (ev->type == BLE_GAP_EVENT_CONNECT && ev->connect.status != 0)) {
+        if (ev->type == BLE_GAP_EVENT_DISCONNECT) s_last_disconnect_us = esp_timer_get_time();
         advp_link_t link;
         advp_link(&link);
         if (!link.connected) advertise(true);

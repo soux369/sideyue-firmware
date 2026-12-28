@@ -39,8 +39,17 @@ A read from an unenrolled device returns `{}`. An enrolled device returns the fo
 - `board`: board / chip ID (for example `xiao-esp32s3`, `esp32s3`)
 - `muse`: always `"app"` (Muse runs on the iPhone app)
 - `ble.mtu`: current ATT MTU
+- `bat` (optional): battery level (`0..100` %). Omitted when no ADC is configured, when USB-powered, or when inserting it would exceed the 180-byte status limit.
 
-### 1.3 Pairing-relay setup service (`advp_pair`)
+### 1.3 BLE Battery service (`0x180F`, optional)
+
+Exposes the standard GATT Battery Service. Values and notifications are emitted only on boards where `advp_battery_percent()` returns `0..100`.
+
+| Characteristic UUID | Name | Properties | Description |
+|---|---|---|---|
+| `0x2A19` | Battery Level | Read (encryption required) / Notify | `0..100` (1-byte uint8). Notified on change or every 60 s. On boards without battery sensing (`-1`), Read returns an error and no notifications are sent |
+
+### 1.4 Pairing-relay setup service (`advp_pair`)
 
 Used when relaying the Community Pairing v5 setup service (advertised and accepted only while an `advp_pair` session is active).
 
@@ -65,23 +74,36 @@ Used when relaying the Community Pairing v5 setup service (advertised and accept
 |---|---|---|
 | `ping` | Connectivity check | `ok` |
 | `pace` | Returns the pacing generation | `ok 3` |
+| `battery` / `bat` | Returns the battery level percentage | `ok <0..100>` or `ok -1` (unavailable / USB-powered) |
 | `result <id>` | Fetch one of the last 8 replies again | For checking after a timeout |
 | `enroll.open [SEC]` | Open a new iPhone enrollment window | `SEC` is `1..120` (default `60`). Enrolled devices only |
 | `reset` | Release all buttons, keys, and touch; clear Y-gain remainder | Recommended before and after other commands |
 | `home [down]` | Move the pointer to the top-left corner (`down`: bottom-left) | Anchor to a screen edge |
 | `move DX DY [SPEED]` | Relative pointer move | `DX, DY` up to `±4000`. Limited to `≤7` units/report and 10 ms spacing to avoid iOS acceleration; Y is scaled by `0.92` with remainder carry |
-| `click` | Left click (held 60 ms) | — |
+| `click` | Left click (held 60 ms) | Reply: `ok click <reports>` (`d=<n>` appended on `NOTIFY_TX` failure) |
 | `press` / `release` | Left button down / up | Auto-release after 5 seconds of silence if still held |
 | `press_for MS` | Hold for the given milliseconds (`1..60000`) then release | — |
 | `flick DX DY [SPEED]` | Drag / flick | `DX, DY` up to `±4000`. No Y scaling, to keep speed |
 | `scroll WHEEL [PAN]` | Scroll (clamped to `-127..127`) | Sends Mouse Report Wheel (`0x38`) / AC Pan (`0x0238`) |
-| `key <combo>` | Key input (for example `escape`, `enter`, `cmd+h`, `cmd+tab`, `cmd+space`, `cmd+f`, `cmd+l`, `ac_home`, `eject`) | Case-insensitive. With modifiers: modifier 20 ms first, main key held 50 ms, main key released 20 ms, then modifier released. Consumer names are held 40 ms |
-| `consumer <name\|0xHEX>` | Send Consumer Control (`ac_home`, `play_pause`, `next_track`, `prev_track`, `stop`, `vol_up`, `vol_down`, `mute`, `bright_up`, `bright_down`, `eject`, `ac_back`, `ac_search`, or `0x0001..0x03FF`) | Held 40 ms then released |
-| `type <ASCII>` | Type an ASCII string with a US keyboard layout | Send limit 4000 ms |
-| `touch X Y [HOLD_MS]` | Absolute-coordinate tap | `X, Y` are `0..10000`. `HOLD_MS` is `10..5000` (default `100` ms; at 40 ms or more, Tip=1 is resent mid-hold) |
-| `touchdown X Y` / `touchmove X Y` / `touchup` | Individual absolute-touch control | For composing drags and long presses |
-| `touchswipe X1 Y1 X2 Y2 [MS]` | Absolute-coordinate swipe (about 13 ms spacing, 4–40 interpolated steps, default 260 ms / 20 steps) | `MS` is `40..5000` (default `260` ms) |
+| `key <combo>` | Key input (for example `escape`, `enter`, `cmd+h`, `cmd+tab`, `cmd+space`, `cmd+f`, `cmd+l`, `ac_home`, `eject`) | Case-insensitive. With modifiers: modifier 20 ms first, main key held 50 ms, main key released 20 ms, then modifier released. Consumer names are held 40 ms. Reply: `ok key <reports>` (`d=<n>` on failure) |
+| `consumer <name\|0xHEX>` | Send Consumer Control (`ac_home`, `play_pause`, `next_track`, `prev_track`, `stop`, `vol_up`, `vol_down`, `mute`, `bright_up`, `bright_down`, `eject`, `ac_back`, `ac_search`, or `0x0001..0x03FF`) | Held 40 ms then released. Reply: `ok consumer <reports>` (`d=<n>` on failure) |
+| `type <ASCII>` | Type an ASCII string with a US keyboard layout | Send limit 4000 ms. Reply: `ok <typed>` (`d=<n>` on failure) |
+| `touch X Y [HOLD_MS]` | Absolute-coordinate tap | `X, Y` are `0..10000`. `HOLD_MS` is `10..5000` (default `100` ms; at 40 ms or more, Tip=1 is resent mid-hold). Reply: `ok touch <reports> <hold_ms>` (`d=<n>` on failure) |
+| `touchdown X Y` / `touchmove X Y` / `touchup` | Individual absolute-touch control | For composing drags and long presses. Reply: `ok touch <reports>` |
+| `touchswipe X1 Y1 X2 Y2 [MS]` | Absolute-coordinate swipe (about 13 ms spacing, 4–40 interpolated steps, default 260 ms / 20 steps) | `MS` is `40..5000` (default `260` ms). Reply: `ok swipe <reports> <ms>` (`d=<n>` on failure) |
 | `utype <hex>` | Unicode direct input as UTF-16LE hex | See section 4 |
+
+### Input completion ACKs and backward compatibility
+
+Input commands append optional metrics after `<id> ok` (older apps ignore extra tokens after `ok`):
+- `<reports>`: number of HID reports accepted by the BLE stack
+- `d=<n>`: count of failed HID `BLE_GAP_EVENT_NOTIFY_TX` events during the command (for burst drop detection)
+- `r=<n>` (`utype`): buffer-pressure retries
+- `<elapsed>ms` (`utype`): elapsed send time in milliseconds
+
+### Faster BLE reconnection
+
+After boot or disconnect, the board advertises at a fast **20–30 ms** interval for **60 seconds**, then transitions to a **100–152.5 ms** power-saving interval. Reconnection latency is logged in milliseconds upon reconnect.
 
 ---
 
@@ -121,7 +143,7 @@ Example: 7 utype 533093306b3061306f30   # 「こんにちは」
 
 | Reply | Meaning |
 |---|---|
-| `<id> ok <n>` | All `<n>` code units were sent and released |
+| `<id> ok <n> <ms>ms [d=<drop> r=<retry>]` | All `<n>` code units were sent and released (`d`/`r` appended only when drops or retries occurred; backward-compatible with older apps) |
 | `<id> err usage: utype <hex utf16le>` | Missing argument or extra token |
 | `<id> err utype invalid hex` | Not grouped in 4 characters, or not hex |
 | `<id> err utype too long (max 120 code units)` | More than 120 code units |

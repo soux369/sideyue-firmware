@@ -48,6 +48,8 @@ static uint8_t s_buttons, s_modifiers, s_keys[6];
 static int64_t s_last_report_us, s_release_at_us;
 static bool s_failed;
 static bool s_touch_down;
+static uint32_t s_cmd_reports;
+static uint32_t s_utype_retries;
 static atomic_uint s_disconnect_gen;
 static unsigned s_seen_disconnect_gen;
 static bool s_cmd_active;
@@ -167,6 +169,7 @@ static void mouse(int8_t dx, int8_t dy, int8_t wheel, int8_t pan)
         if ((s_cmd_active && cmd_disconnected()) || !hid_ready() || esp_timer_get_time() - start > REPORT_RETRY_US) s_failed = true;
         else delay_ms(2);
     }
+    if (!s_failed) s_cmd_reports++;
     s_last_report_us = esp_timer_get_time();
 }
 
@@ -178,6 +181,7 @@ static void keyboard(void)
         if ((s_cmd_active && cmd_disconnected()) || !keyboard_ready() || esp_timer_get_time() - start > REPORT_RETRY_US) s_failed = true;
         else delay_ms(2);
     }
+    if (!s_failed) s_cmd_reports++;
     s_last_report_us = esp_timer_get_time();
 }
 
@@ -189,6 +193,7 @@ static void consumer_report(uint16_t usage)
         if ((s_cmd_active && cmd_disconnected()) || !consumer_ready() || esp_timer_get_time() - start > REPORT_RETRY_US) s_failed = true;
         else delay_ms(2);
     }
+    if (!s_failed) s_cmd_reports++;
     s_last_report_us = esp_timer_get_time();
 }
 
@@ -216,6 +221,7 @@ static void touch_report(bool tip, long x, long y)
         if ((s_cmd_active && cmd_disconnected()) || !touch_ready() || esp_timer_get_time() - start > REPORT_RETRY_US) s_failed = true;
         else delay_ms(2);
     }
+    if (!s_failed) s_cmd_reports++;
     s_last_report_us = esp_timer_get_time();
 }
 
@@ -233,8 +239,9 @@ static void unicode_report(uint16_t unit)
     int64_t start = esp_timer_get_time();
     while (!s_failed && !advp_hid_unicode(unit)) {
         if ((s_cmd_active && cmd_disconnected()) || !unicode_ready() || esp_timer_get_time() - start > UTYPE_RETRY_US) s_failed = true;
-        else delay_ms(2);
+        else { s_utype_retries++; delay_ms(2); }
     }
+    if (!s_failed) s_cmd_reports++;
     s_last_report_us = esp_timer_get_time();
 }
 
@@ -310,6 +317,11 @@ static void utype(const char *rest, char *reply, size_t cap)
     if (!link.hid) { snprintf(reply, cap, "err Bluetooth HID not paired"); return; }
     if (!link.unicode) { snprintf(reply, cap, "err unicode not subscribed"); return; }
     s_failed = false;
+    s_cmd_reports = 0;
+    s_utype_retries = 0;
+    uint32_t tx_ok_before = 0, tx_fail_before = 0;
+    advp_hid_tx_stats(&tx_ok_before, &tx_fail_before);
+    int64_t start_us = esp_timer_get_time();
     size_t sent = 0;
     uint16_t prev = 0;
     for (size_t i = 0; i < n && !s_failed; i++) {
@@ -325,8 +337,22 @@ static void utype(const char *rest, char *reply, size_t cap)
         delay_ms(UTYPE_STEP_MS);
     }
     if (!s_failed) unicode_report(0);
-    if (s_failed) snprintf(reply, cap, "err utyped %u of %u: report failed", (unsigned)sent, (unsigned)n);
-    else snprintf(reply, cap, "ok %u", (unsigned)n);
+    int elapsed_ms = (int)((esp_timer_get_time() - start_us) / 1000);
+    uint32_t tx_ok_after = 0, tx_fail_after = 0;
+    advp_hid_tx_stats(&tx_ok_after, &tx_fail_after);
+    uint32_t dropped = tx_fail_after - tx_fail_before;
+    if (dropped > 0 || s_utype_retries > 0) {
+        ESP_LOGW("advp.cmd", "utype stats: units=%u/%u ms=%d drop=%lu retry=%lu",
+                 (unsigned)sent, (unsigned)n, elapsed_ms, (unsigned long)dropped, (unsigned long)s_utype_retries);
+    }
+    if (s_failed) {
+        snprintf(reply, cap, "err utyped %u of %u: report failed", (unsigned)sent, (unsigned)n);
+    } else if (dropped > 0 || s_utype_retries > 0) {
+        snprintf(reply, cap, "ok %u %dms d=%lu r=%lu", (unsigned)n, elapsed_ms,
+                 (unsigned long)dropped, (unsigned long)s_utype_retries);
+    } else {
+        snprintf(reply, cap, "ok %u %dms", (unsigned)n, elapsed_ms);
+    }
 }
 
 static void run(const char *line, char *reply, size_t cap)
@@ -349,11 +375,18 @@ static void run(const char *line, char *reply, size_t cap)
     if (strcmp(verb, "enroll.open") == 0) { enroll_open(rest, reply, cap); return; }
     if (strcmp(verb, "ping") == 0) return;
     if (strcmp(verb, "pace") == 0) { snprintf(reply, cap, "ok 3"); return; }
+    if (strcmp(verb, "battery") == 0 || strcmp(verb, "bat") == 0) {
+        snprintf(reply, cap, "ok %d", advp_battery_percent());
+        return;
+    }
     if (advp_cmd_ext(verb, rest, reply, cap)) return;
     if (strcmp(verb, "utype") == 0) { utype(rest, reply, cap); return; }
     if (!hid_ready()) { snprintf(reply, cap, "err Bluetooth HID not paired"); return; }
 
     s_failed = false;
+    s_cmd_reports = 0;
+    uint32_t tx_ok_before = 0, tx_fail_before = 0;
+    advp_hid_tx_stats(&tx_ok_before, &tx_fail_before);
     if (strcmp(verb, "reset") == 0) {
         s_move_y_carry = 0;
         release_all();
@@ -373,6 +406,13 @@ static void run(const char *line, char *reply, size_t cap)
         s_buttons |= 1; mouse(0, 0, 0, 0);
         delay_ms(CLICK_MS);
         s_buttons &= (uint8_t)~1; mouse(0, 0, 0, 0);
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok click %lu d=%lu", (unsigned long)s_cmd_reports, (unsigned long)drop);
+            else snprintf(reply, cap, "ok click %lu", (unsigned long)s_cmd_reports);
+        }
     } else if (strcmp(verb, "press") == 0) {
         s_release_at_us = 0;
         s_buttons |= 1; mouse(0, 0, 0, 0);
@@ -419,19 +459,29 @@ static void run(const char *line, char *reply, size_t cap)
             delay_ms((uint32_t)hold);
         }
         touch_lift();
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok touch %lu %ld d=%lu", (unsigned long)s_cmd_reports, hold, (unsigned long)drop);
+            else snprintf(reply, cap, "ok touch %lu %ld", (unsigned long)s_cmd_reports, hold);
+        }
     } else if (strcmp(verb, "touchdown") == 0) {
         long v[2];
         if (parse_longs(rest, v, 2) != 2) { snprintf(reply, cap, "err usage: touchdown X Y"); return; }
         if (!touch_ready()) { snprintf(reply, cap, "err touch not subscribed"); return; }
         touch_report(true, v[0], v[1]);
+        if (!s_failed) snprintf(reply, cap, "ok touch %lu", (unsigned long)s_cmd_reports);
     } else if (strcmp(verb, "touchmove") == 0) {
         long v[2];
         if (parse_longs(rest, v, 2) != 2) { snprintf(reply, cap, "err usage: touchmove X Y"); return; }
         if (!touch_ready()) { snprintf(reply, cap, "err touch not subscribed"); return; }
         touch_report(true, v[0], v[1]);
+        if (!s_failed) snprintf(reply, cap, "ok touch %lu", (unsigned long)s_cmd_reports);
     } else if (strcmp(verb, "touchup") == 0) {
         if (!touch_ready()) { snprintf(reply, cap, "err touch not subscribed"); return; }
         touch_lift();
+        if (!s_failed) snprintf(reply, cap, "ok touch %lu", (unsigned long)s_cmd_reports);
     } else if (strcmp(verb, "touchswipe") == 0) {
         /* touchswipe X1 Y1 X2 Y2 [MS] -- parsed from rest directly (needs 5 numbers). */
         long v[5];
@@ -457,6 +507,13 @@ static void run(const char *line, char *reply, size_t cap)
             if (i < steps && !s_failed) delay_ms(step_ms);
         }
         touch_lift();
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok swipe %lu %ld d=%lu", (unsigned long)s_cmd_reports, ms, (unsigned long)drop);
+            else snprintf(reply, cap, "ok swipe %lu %ld", (unsigned long)s_cmd_reports, ms);
+        }
     } else if (strcmp(verb, "scroll") == 0) {
         long v[2];
         int argc = parse_longs(rest, v, 2);
@@ -467,6 +524,13 @@ static void run(const char *line, char *reply, size_t cap)
         if (!usage) { snprintf(reply, cap, "err unknown consumer key"); return; }
         if (!consumer_ready()) { snprintf(reply, cap, "err consumer not subscribed"); return; }
         send_consumer(usage);
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok consumer %lu d=%lu", (unsigned long)s_cmd_reports, (unsigned long)drop);
+            else snprintf(reply, cap, "ok consumer %lu", (unsigned long)s_cmd_reports);
+        }
     } else if (strcmp(verb, "key") == 0) {
         uint16_t consumer = advp_consumer_parse(rest, false);
         if (consumer) {
@@ -500,6 +564,13 @@ static void run(const char *line, char *reply, size_t cap)
                 memset(s_keys, 0, sizeof(s_keys));
                 keyboard();
             }
+        }
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok key %lu d=%lu", (unsigned long)s_cmd_reports, (unsigned long)drop);
+            else snprintf(reply, cap, "ok key %lu", (unsigned long)s_cmd_reports);
         }
     } else if (strcmp(verb, "type") == 0) {
         if (!keyboard_ready()) { snprintf(reply, cap, "err keyboard not subscribed"); return; }
@@ -535,6 +606,13 @@ static void run(const char *line, char *reply, size_t cap)
             if (!reason) reason = cmd_disconnected() ? "disconnected" : "report failed";
             snprintf(reply, cap, "err typed %u of %u: %s", (unsigned)typed, (unsigned)total, reason);
             return;
+        }
+        if (!s_failed) {
+            uint32_t ok_a = 0, fail_a = 0;
+            advp_hid_tx_stats(&ok_a, &fail_a);
+            uint32_t drop = fail_a - tx_fail_before;
+            if (drop) snprintf(reply, cap, "ok %u d=%lu", (unsigned)typed, (unsigned long)drop);
+            else snprintf(reply, cap, "ok %u", (unsigned)typed);
         }
     } else {
         snprintf(reply, cap, "err unknown command");

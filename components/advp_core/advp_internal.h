@@ -17,7 +17,7 @@
 #define REPORT_UNICODE 5 /* Dive Yue: Unicode (Usage Page 0x10), one UTF-16 code unit per report */
 
 typedef struct {
-    uint16_t reply, status, input[REPORT_UNICODE + 1];   /* filled by NimBLE when the table is registered */
+    uint16_t reply, status, battery, input[REPORT_UNICODE + 1];   /* filled by NimBLE when the table is registered */
     uint16_t pair_rx, pair_tx;
 } advp_handles_t;
 

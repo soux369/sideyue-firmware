@@ -231,6 +231,18 @@ static int hid_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt 
     }
 }
 
+static int battery_access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn;
+    (void)attr;
+    (void)arg;
+    if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return BLE_ATT_ERR_UNLIKELY;
+    int pct = advp_battery_percent();
+    if (pct < 0 || pct > 100) return BLE_ATT_ERR_READ_NOT_PERMITTED;
+    uint8_t val = (uint8_t)pct;
+    return append(ctxt->om, &val, 1);
+}
+
 #define REPORT_REF(r)                                                                           \
     (struct ble_gatt_dsc_def[])                                                                 \
     {                                                                                           \
@@ -282,6 +294,15 @@ static const struct ble_gatt_svc_def SERVICES[] = {
               .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_WRITE |
                        BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC,
               .descriptors = REPORT_REF(REF_LEDS) },
+            { 0 },
+        },
+    },
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180F),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            { .uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = battery_access, .val_handle = &advp_handles.battery,
+              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY },
             { 0 },
         },
     },

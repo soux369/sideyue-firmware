@@ -39,8 +39,17 @@ Report Protocol のみ対応（HID 1.11）。以下の 5 つのレポート（Re
 - `board`: ボード / チップ ID（例: `xiao-esp32s3`, `esp32s3`）
 - `muse`: 常に `"app"`（Muse は iPhone アプリ側で動作）
 - `ble.mtu`: 現在の ATT MTU
+- `bat`（任意）: 電池残量（`0..100` %）。ADC 未設定または USB 給電時は省略（180 バイト上限を優先し、最大長時は省略）。
 
-### 1.3 ペアリング中継用セットアップサービス（`advp_pair`）
+### 1.3 BLE Battery サービス（`0x180F`、任意）
+
+標準 GATT Battery Service を公開します。`advp_battery_percent()` が `0..100` を返す基板でのみ値応答・通知を行います。
+
+| Characteristic UUID | 名称 | 属性 | 説明 |
+|---|---|---|---|
+| `0x2A19` | Battery Level | Read（暗号必須）/ Notify | `0..100`（1 バイト uint8）。変化時または 60 秒ごとに通知。未対応基板（`-1`）では Read にエラー応答し、通知しない |
+
+### 1.4 ペアリング中継用セットアップサービス（`advp_pair`）
 
 Community Pairing v5 セットアップサービスを中継する際に使用します（`advp_pair` セッション有効時のみ広告・受理）。
 
@@ -65,23 +74,36 @@ Community Pairing v5 セットアップサービスを中継する際に使用�
 |---|---|---|
 | `ping` | 疎通確認 | `ok` |
 | `pace` | ペーシング世代を返す | `ok 3` |
+| `battery` / `bat` | 電池残量を返す | `ok <0..100>` または `ok -1`（未対応 / USB 給電） |
 | `result <id>` | 直近 8 件の応答を再取得 | タイムアウト時の確認用 |
 | `enroll.open [SEC]` | 新規 iPhone 登録窓を開く | `SEC` は `1..120`（省略時 `60`）。登録済み端末のみ有効 |
 | `reset` | 全ボタン・キー・タッチを解放、Y ゲイン端数をクリア | 実行前後で送信推奨 |
 | `home [down]` | ポインタを左上（`down` 指定時は左下）隅へ移動 | 画面端へのアンカー用 |
 | `move DX DY [SPEED]` | 相対ポインタ移動 | `DX, DY` は `±4000` まで。iOS 加速度抑制のため `≤7` 単位/レポート・10 ms 間隔に制限し、Y 方向は `0.92` 倍（端数繰り越し）で補正 |
-| `click` | 左クリック（60 ms 保持） | — |
+| `click` | 左クリック（60 ms 保持） | `ok click <reports>`（`NOTIFY_TX` 失敗時は `d=<n>` 付記） |
 | `press` / `release` | 左ボタン押下 / 解放 | 未解放のまま 5 秒無通信で自動解放 |
 | `press_for MS` | 指定ミリ秒（`1..60000`）押下して自動解放 | — |
 | `flick DX DY [SPEED]` | ドラッグ・フリック | `DX, DY` は `±4000` まで。速度維持のため Y スケーリングなし |
 | `scroll WHEEL [PAN]` | スクロール（`-127..127` にクランプ） | Mouse Report の Wheel (`0x38`) / AC Pan (`0x0238`) 送信 |
-| `key <combo>` | キー入力（例: `escape`, `enter`, `cmd+h`, `cmd+tab`, `cmd+space`, `cmd+f`, `cmd+l`, `ac_home`, `eject`） | 大小文字不問。修飾付きは修飾先行20 ms→主キー50 ms保持→主キー解放20 ms→修飾解放。Consumer 名は 40 ms 保持 |
-| `consumer <name\|0xHEX>` | Consumer Control 送信（`ac_home`, `play_pause`, `next_track`, `prev_track`, `stop`, `vol_up`, `vol_down`, `mute`, `bright_up`, `bright_down`, `eject`, `ac_back`, `ac_search`, または `0x0001..0x03FF`） | 40 ms 保持して解放 |
-| `type <ASCII>` | ASCII 文字列を US 配列キーボードで入力 | 送信上限 4000 ms |
-| `touch X Y [HOLD_MS]` | 絶対座標タップ | `X, Y` は `0..10000`、`HOLD_MS` は `10..5000`（既定 `100` ms、40 ms 以上は中間で Tip=1 再送） |
-| `touchdown X Y` / `touchmove X Y` / `touchup` | 絶対座標タッチの個別制御 | ドラッグや長押し合成用 |
-| `touchswipe X1 Y1 X2 Y2 [MS]` | 絶対座標スワイプ（約 13 ms 間隔、4〜40 ステップ補間、既定 260 ms で 20 ステップ） | `MS` は `40..5000`（既定 `260` ms） |
+| `key <combo>` | キー入力（例: `escape`, `enter`, `cmd+h`, `cmd+tab`, `cmd+space`, `cmd+f`, `cmd+l`, `ac_home`, `eject`） | 大小文字不問。修飾付きは修飾先行20 ms→主キー50 ms保持→主キー解放20 ms→修飾解放。Consumer 名は 40 ms 保持。応答: `ok key <reports>`（失敗時 `d=<n>` 付記） |
+| `consumer <name\|0xHEX>` | Consumer Control 送信（`ac_home`, `play_pause`, `next_track`, `prev_track`, `stop`, `vol_up`, `vol_down`, `mute`, `bright_up`, `bright_down`, `eject`, `ac_back`, `ac_search`, または `0x0001..0x03FF`） | 40 ms 保持して解放。応答: `ok consumer <reports>`（失敗時 `d=<n>` 付記） |
+| `type <ASCII>` | ASCII 文字列を US 配列キーボードで入力 | 送信上限 4000 ms。応答: `ok <typed>`（失敗時 `d=<n>` 付記） |
+| `touch X Y [HOLD_MS]` | 絶対座標タップ | `X, Y` は `0..10000`、`HOLD_MS` は `10..5000`（既定 `100` ms、40 ms 以上は中間で Tip=1 再送）。応答: `ok touch <reports> <hold_ms>`（失敗時 `d=<n>` 付記） |
+| `touchdown X Y` / `touchmove X Y` / `touchup` | 絶対座標タッチの個別制御 | ドラッグや長押し合成用。応答: `ok touch <reports>` |
+| `touchswipe X1 Y1 X2 Y2 [MS]` | 絶対座標スワイプ（約 13 ms 間隔、4〜40 ステップ補間、既定 260 ms で 20 ステップ） | `MS` は `40..5000`（既定 `260` ms）。応答: `ok swipe <reports> <ms>`（失敗時 `d=<n>` 付記） |
 | `utype <hex>` | UTF-16LE hex による Unicode 直接入力 | 詳細は第 4 節 |
+
+### 入力完了 ACK と後方互換性
+
+入力系コマンドの `ok` 行には、後方互換を保ったまま追加メトリクスが付記されます（旧アプリは `<id> ok` 以降を無視します）。
+- `<reports>`: BLE スタックへ受理された HID レポート数
+- `d=<n>`: 実行中に `BLE_GAP_EVENT_NOTIFY_TX` で失敗した HID 通知数（burst 空振り・取りこぼし検知用）
+- `r=<n>`（`utype`）: バッファ不足による再試行回数
+- `<elapsed>ms`（`utype`）: 送信所要ミリ秒
+
+### BLE 再接続高速化
+
+起動・切断後は **60 秒間** 20〜30 ms 間隔の高速広告を行い、以降は 100〜152.5 ms 間隔の省電力広告へ移行します。再接続完了時には所要ミリ秒をログ出力します。
 
 ---
 
@@ -121,7 +143,7 @@ IME やクリップボードを経由せず、フォーカス中の入力欄へ�
 
 | 応答 | 意味 |
 |---|---|
-| `<id> ok <n>` | `<n>` コード単位をすべて送信・解放完了 |
+| `<id> ok <n> <ms>ms [d=<drop> r=<retry>]` | `<n>` コード単位をすべて送信・解放完了（`d`/`r` は失敗・再試行発生時のみ付記。旧アプリは `<id> ok` のみでも互換） |
 | `<id> err usage: utype <hex utf16le>` | 引数不足または余分なトークン |
 | `<id> err utype invalid hex` | 4 文字単位でない、または非 16 進文字 |
 | `<id> err utype too long (max 120 code units)` | 120 コード単位超過 |
