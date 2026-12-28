@@ -16,7 +16,9 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(e);
     ESP_LOGI(TAG, "Dive Yue HID %s, board %s", esp_app_get_description()->version, advp_board_id());
+    musedive_ota_init();
     musedive_console_start();
     musedive_host_start();
     musedive_board_start();
+    musedive_ota_mark_app_valid();
 }

@@ -72,6 +72,7 @@ __attribute__((weak)) void advp_job_link_ready(void) {}
 __attribute__((weak)) bool advp_pair_adv_start(void) { return false; }
 __attribute__((weak)) void advp_pair_adv_stop(void) {}
 __attribute__((weak)) int advp_battery_percent(void) { return -1; }
+__attribute__((weak)) const char *advp_ota_status_state(void) { return NULL; }
 
 void advp_hid_tx_stats(uint32_t *ok_out, uint32_t *fail_out)
 {
@@ -826,6 +827,7 @@ int advp_status_now(char *out, size_t cap)
         .mtu = link.mtu,
         .has_battery = has_bat,
         .battery = has_bat ? (uint8_t)bat : 0,
+        .ota = advp_ota_status_state(),
     };
     return advp_status_json(&s, out, cap);
 }

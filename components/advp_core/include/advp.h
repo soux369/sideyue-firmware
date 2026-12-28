@@ -102,6 +102,8 @@ bool advp_pair_adv_start(void);
 void advp_pair_adv_stop(void);
 /* Battery level percentage (0..100), or -1 when unavailable / USB-powered. */
 int advp_battery_percent(void);
+/* Optional OTA state string for status JSON ("rx", "verifying", "done", "err"); NULL when idle. */
+const char *advp_ota_status_state(void);
 
 #ifdef __cplusplus
 }

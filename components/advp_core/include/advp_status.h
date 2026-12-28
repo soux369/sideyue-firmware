@@ -23,6 +23,7 @@ typedef struct {
     uint16_t mtu;
     bool has_battery;    /* true when battery holds a valid 0..100% reading */
     uint8_t battery;     /* 0..100 when has_battery is true */
+    const char *ota;     /* optional OTA state ("rx", "verifying", "done", "err"); NULL/empty omitted */
 } advp_status_t;
 
 /* snprintf's result: the line is usable when 0 < result < cap. */

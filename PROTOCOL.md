@@ -40,6 +40,7 @@ Report Protocol のみ対応（HID 1.11）。以下の 5 つのレポート（Re
 - `muse`: 常に `"app"`（Muse は iPhone アプリ側で動作）
 - `ble.mtu`: 現在の ATT MTU
 - `bat`（任意）: 電池残量（`0..100` %）。ADC 未設定または USB 給電時は省略（180 バイト上限を優先し、最大長時は省略）。
+- `ota`（任意）: OTA 更新状態（`"rx"` / `"verifying"` / `"done"` / `"err"`）。待機中（idle）または 180 バイト上限を超える場合は省略（後方互換）。
 
 ### 1.3 BLE Battery サービス（`0x180F`、任意）
 
@@ -188,7 +189,48 @@ IME やクリップボードを経由せず、フォーカス中の入力欄へ�
 
 ---
 
-## 6. 信頼・登録・セキュリティモデル
+## 6. BLE OTA 更新プロトコル（AdvLink チャンク転送）
+
+既存の AdvLink サービス（`cmd` / `reply` / `status`）上で完結するため、GATT テーブルおよび HID Report Map は不変（旧アプリ・既存ペアリングと後方互換）。
+
+### パーティション構成（4 MB フラッシュ）
+
+`nvs`（ボンド・登録済み端末）は初回リリースから **`0x200000` / `0x10000` に固定**し、更新時もペアリングを保持します。
+
+| 名前 | 種別 | Offset | Size | 説明 |
+|---|---|---|---|---|
+| `otadata` | data / ota | `0x9000` | `0x2000` | 起動スロット管理 |
+| `ota_0` | app / ota_0 | `0x10000` | `0x1F0000` | 旧 `factory` と同一位置・サイズ |
+| `nvs` | data / nvs | `0x200000` | `0x10000` | 不変（ペアリング保持） |
+| `ota_1` | app / ota_1 | `0x210000` | `0x1F0000` | 交互更新スロット |
+
+### コマンド一覧（`cmd` Characteristic）
+
+| コマンド | 動作 | 応答（`<id>` 付き） |
+|---|---|---|
+| `ota begin <size> <sha256_hex> <sig_hex>` | OTA 開始（`size`: バイト数、`sha256_hex`: 64 桁 hex、`sig_hex`: ECDSA P-256 raw `r\|\|s` 128 桁 hex） | `ok begin <size>` / `err ota <reason>` |
+| `ota chunk <offset> <base64>` | 期待オフセットへバイナリチャンク書き込み（raw 最大 270 B / base64 360 B） | `ok chunk <received>` / `err ota <reason>` |
+| `ota finish` | 全バイト受信確認・SHA-256 照合・ECDSA P-256 署名検証・`esp_ota_set_boot_partition`・500 ms 後に再起動 | `ok done` / `err ota <reason>` |
+| `ota abort` | 進行中の OTA を中断して idle へ戻る | `ok aborted` |
+| `ota status` | 現在状態を取得 | `ok <idle\|rx\|verifying\|done\|err> <received>/<size> <pct>%` |
+
+### イベント通知（`reply` Characteristic）
+
+アプリ側 build94 受信済みの非同期イベント形式（`<id>` なし）で通知されます。
+
+- `ota progress <pct>`: `0..100`（開始時 `0`、以降 5% 刻みおよび完了時 `100`）
+- `ota done`: 署名検証・ブートスロット切替完了（直後に再起動）
+- `ota err <reason>`: 失敗通知（主な理由: `unsigned`, `key_unconfigured`, `bad_size`, `bad_hash`, `bad_sig_format`, `seq_mismatch`, `bad_chunk`, `incomplete`, `hash_mismatch`, `bad_sig`, `write_failed`, `end_failed`, `busy`, `not_started`）
+
+### 署名検証・ロールバック・鍵運用
+
+- **署名なし / 改竄イメージの拒否**: `sig_hex` 欠落・`none` は `unsigned`、SHA-256 不一致は `hash_mismatch`、ECDSA P-256 署名不一致は `bad_sig` で拒否し、書き込みスロットを `esp_ota_abort()` で破棄します。
+- **公開鍵プレースホルダ（Fail-Closed）**: public リポジトリには秘密鍵を絶対に含めません。`main/musedive_ota.c` の `MUSEDIVE_OTA_PUBKEY` はプレースホルダ（全ゼロ）であり、配布用ビルドで実公開鍵に差し替えるまでは `key_unconfigured` で全 OTA を拒否します。
+- **自動ロールバック**: `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` を有効化しています。新イメージ起動後の初期化完了時に `esp_ota_mark_app_valid_cancel_rollback()` を呼び、起動失敗時はブートローダが前スロットへ自動復帰します。
+
+---
+
+## 7. 信頼・登録・セキュリティモデル
 
 - **登録上限**: 最大 4 台の iPhone を NVS（namespace `advp`）に保存。5 台目は最も古い登録と入れ替え。
 - **初回所有者**: フラッシュ後、最初にボンディング・購読した iPhone が自動登録されます。

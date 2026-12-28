@@ -9,7 +9,7 @@ trap 'rm -rf "$out"' EXIT
 
 cc_flags=(-std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$core/include")
 
-for test in enroll status unicode pair key; do
+for test in enroll status unicode pair key ota; do
     cc "${cc_flags[@]}" -o "$out/test_$test" "$here/test_$test.c" "$core/advp_$test.c"
     "$out/test_$test"
 done

@@ -1,5 +1,7 @@
-# Frozen from the first release: NVS (bonds and enrolled phones) sits after the app, so even a merged image
-# written at 0x0 never reaches it. Moving it later would lose every pairing on update.
+# NVS (bonds and enrolled phones) stays frozen at 0x200000 so updates never lose pairings.
+# ota_0 keeps factory's exact offset and size (0x10000, 0x1F0000); ota_1 fills the remaining 4 MB flash.
 # Name,   Type, SubType, Offset,   Size
-factory,  app,  factory, 0x10000,  0x1F0000,
+otadata,  data, ota,     0x9000,   0x2000,
+ota_0,    app,  ota_0,   0x10000,  0x1F0000,
 nvs,      data, nvs,     0x200000, 0x10000,
+ota_1,    app,  ota_1,   0x210000, 0x1F0000,

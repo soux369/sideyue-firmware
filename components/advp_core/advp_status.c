@@ -53,5 +53,13 @@ int advp_status_json(const advp_status_t *s, char *out, size_t cap)
             n = n - 1 + bn;
         }
     }
+    if (n > 0 && (size_t)n < cap && s->ota && s->ota[0] != '\0' && out[n - 1] == '}') {
+        char ota[24];
+        int on = snprintf(ota, sizeof(ota), ",\"ota\":\"%.9s\"}", s->ota);
+        if (on > 0 && (size_t)(n - 1 + on) < cap) {
+            snprintf(out + n - 1, cap - (size_t)(n - 1), "%s", ota);
+            n = n - 1 + on;
+        }
+    }
     return n;
 }

@@ -40,6 +40,7 @@ A read from an unenrolled device returns `{}`. An enrolled device returns the fo
 - `muse`: always `"app"` (Muse runs on the iPhone app)
 - `ble.mtu`: current ATT MTU
 - `bat` (optional): battery level (`0..100` %). Omitted when no ADC is configured, when USB-powered, or when inserting it would exceed the 180-byte status limit.
+- `ota` (optional): OTA update state (`"rx"` / `"verifying"` / `"done"` / `"err"`). Omitted while idle or when inserting it would exceed the 180-byte status limit (backward-compatible).
 
 ### 1.3 BLE Battery service (`0x180F`, optional)
 
@@ -188,7 +189,48 @@ The enrolled iPhone writes raw JSON (`{...}`) or numbered AdvLink JSON (`<id> {.
 
 ---
 
-## 6. Trust, enrollment, and security model
+## 6. BLE OTA update protocol (AdvLink chunk transfer)
+
+Runs entirely over the existing AdvLink characteristics (`cmd` / `reply` / `status`), leaving the GATT table and HID Report Map unchanged for full backward compatibility with existing apps and iOS pairings.
+
+### Partition layout (4 MB flash)
+
+`nvs` (bonds and enrolled phones) remains **frozen at `0x200000` / `0x10000`** so updates preserve all pairings.
+
+| Name | Type | Offset | Size | Notes |
+|---|---|---|---|---|
+| `otadata` | data / ota | `0x9000` | `0x2000` | Boot slot selection state |
+| `ota_0` | app / ota_0 | `0x10000` | `0x1F0000` | Exact same offset and size as legacy `factory` |
+| `nvs` | data / nvs | `0x200000` | `0x10000` | Unchanged (preserves pairings) |
+| `ota_1` | app / ota_1 | `0x210000` | `0x1F0000` | Alternating OTA slot |
+
+### Commands (`cmd` characteristic)
+
+| Command | Action | Reply (with `<id>`) |
+|---|---|---|
+| `ota begin <size> <sha256_hex> <sig_hex>` | Start OTA (`size`: bytes, `sha256_hex`: 64 hex chars, `sig_hex`: ECDSA P-256 raw `r\|\|s` 128 hex chars) | `ok begin <size>` / `err ota <reason>` |
+| `ota chunk <offset> <base64>` | Write a sequential chunk at `offset` (max 270 B raw / 360 B base64) | `ok chunk <received>` / `err ota <reason>` |
+| `ota finish` | Confirm full size, verify SHA-256 and ECDSA P-256 signature, call `esp_ota_set_boot_partition`, and reboot after 500 ms | `ok done` / `err ota <reason>` |
+| `ota abort` | Abort an active OTA session and return to idle | `ok aborted` |
+| `ota status` | Query current OTA state | `ok <idle\|rx\|verifying\|done\|err> <received>/<size> <pct>%` |
+
+### Event notifications (`reply` characteristic)
+
+Emitted as unsolicited event lines matching the app build94 receiver format (no `<id>` prefix):
+
+- `ota progress <pct>`: `0..100` (emitted at `0`, every 5%, and `100`)
+- `ota done`: verification passed and boot slot switched (reboot follows)
+- `ota err <reason>`: failure notification (`unsigned`, `key_unconfigured`, `bad_size`, `bad_hash`, `bad_sig_format`, `seq_mismatch`, `bad_chunk`, `incomplete`, `hash_mismatch`, `bad_sig`, `write_failed`, `end_failed`, `busy`, `not_started`)
+
+### Signature verification, rollback, and key handling
+
+- **Reject unsigned or tampered images**: missing/`none` signatures fail with `unsigned`, SHA-256 mismatches fail with `hash_mismatch`, and invalid ECDSA P-256 signatures fail with `bad_sig`, aborting the OTA handle via `esp_ota_abort()`.
+- **Public key placeholder (fail-closed)**: no private key is ever committed to the public repository. `MUSEDIVE_OTA_PUBKEY` in `main/musedive_ota.c` is an all-zero placeholder; OTA updates fail closed with `key_unconfigured` until replaced with the distribution ECDSA P-256 public key.
+- **Automatic rollback**: `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` is enabled. After successful boot initialization, `esp_ota_mark_app_valid_cancel_rollback()` confirms the image; otherwise the bootloader rolls back to the previous slot.
+
+---
+
+## 7. Trust, enrollment, and security model
 
 - **Enrollment limit**: Up to 4 iPhones stored in NVS (namespace `advp`). A fifth replaces the oldest enrollment.
 - **First owner**: After flashing, the first iPhone that bonds and subscribes is enrolled automatically.

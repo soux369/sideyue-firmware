@@ -60,13 +60,21 @@ int main(void)
     with_bat.battery = 87;
     n = advp_status_json(&with_bat, out, sizeof(out));
     CHECK(n > 0 && n < ADVP_STATUS_MAX && strstr(out, ",\"bat\":87}") != NULL, "battery field present: %s", out);
+    CHECK(strstr(out, "\"ota\":") == NULL, "ota omitted when NULL: %s", out);
+
+    advp_status_t with_ota = s;
+    with_ota.hid = true;
+    with_ota.ota = "rx";
+    n = advp_status_json(&with_ota, out, sizeof(out));
+    CHECK(n > 0 && n < ADVP_STATUS_MAX && strstr(out, ",\"ota\":\"rx\"}") != NULL, "ota field present: %s", out);
 
     advp_status_t worst_bat = worst;
     worst_bat.has_battery = true;
     worst_bat.battery = 100;
+    worst_bat.ota = "verifying";
     n = advp_status_json(&worst_bat, small, sizeof(small));
-    CHECK(n > 0 && n < (int)sizeof(small), "worst status with battery never overflows ADVP_STATUS_MAX: n=%d", n);
-    CHECK(small[n - 1] == '}' && small[n - 2] == '}', "worst status with battery still closes object: %s", small);
+    CHECK(n > 0 && n < (int)sizeof(small), "worst status with battery+ota never overflows ADVP_STATUS_MAX: n=%d", n);
+    CHECK(small[n - 1] == '}' && small[n - 2] == '}', "worst status with battery+ota still closes object: %s", small);
 
     CHECK(advp_battery_percent_from_mv(0) == -1, "0 mV -> unavailable");
     CHECK(advp_battery_percent_from_mv(-100) == -1, "negative mV -> unavailable");
