@@ -32,8 +32,10 @@ static void notify_pair_gatt_changed(void)
         ESP_LOGW(TAG, "pair service handle not found; skipping Service Changed");
         return;
     }
-    /* PAIR_SVC_UUID is registered last in SERVICES[], after AdvLink and HID, so invalidating
-     * [start_handle, 0xFFFF] refreshes cached iOS GATT tables without disturbing HID/AdvLink. */
+    /* Pair is registered after AdvLink and HID (Battery is appended after Pair), so invalidating
+     * [start_handle, 0xFFFF] refreshes cached iOS GATT tables without disturbing HID/AdvLink.
+     * New services must be appended at the end of SERVICES[], never inserted, or bonded
+     * iPhones keep stale handles for everything after the insertion point. */
     ble_svc_gatt_changed(start_handle, 0xFFFF);
     ESP_LOGI(TAG, "GATT Service Changed sent: handles=0x%04x..0xffff", start_handle);
 }

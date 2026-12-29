@@ -1089,14 +1089,11 @@ int advp_gap_event(struct ble_gap_event *ev)
                      ev->subscribe.conn_handle, ev->subscribe.attr_handle, ev->subscribe.cur_notify);
             break;
         }
-        if (ev->subscribe.cur_notify && ev->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_WRITE) {
-            struct ble_gap_conn_desc d;
-            if (ble_gap_conn_find(ev->subscribe.conn_handle, &d) != 0 || !d.sec_state.encrypted) {
-                ESP_LOGW(TAG, "unencrypted CCCD subscribe ignored: conn=%u attr=%u",
-                         ev->subscribe.conn_handle, ev->subscribe.attr_handle);
-                break;
-            }
-        }
+        /* Record CCCD subscriptions even before encryption completes: iOS may subscribe
+         * during re-pairing, and dropping that write left s_reply_sub false forever, so
+         * commands ran but replies were never notified (app-side timeout). Every notify
+         * path (reply/status/battery/HID) still requires advp_trusted(), so recording
+         * the flag early grants nothing by itself. */
         ESP_LOGI(TAG, "hid/link CCCD subscribe: conn=%u attr=%u cur_notify=%u cur_indicate=%u reason=%u",
                  ev->subscribe.conn_handle, ev->subscribe.attr_handle,
                  ev->subscribe.cur_notify, ev->subscribe.cur_indicate, ev->subscribe.reason);

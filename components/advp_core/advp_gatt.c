@@ -299,15 +299,6 @@ static const struct ble_gatt_svc_def SERVICES[] = {
     },
     {
         .type = BLE_GATT_SVC_TYPE_PRIMARY,
-        .uuid = BLE_UUID16_DECLARE(0x180F),
-        .characteristics = (struct ble_gatt_chr_def[]){
-            { .uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = battery_access, .val_handle = &advp_handles.battery,
-              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY },
-            { 0 },
-        },
-    },
-    {
-        .type = BLE_GATT_SVC_TYPE_PRIMARY,
         .uuid = &PAIR_SVC_UUID.u,
         .characteristics = (struct ble_gatt_chr_def[]){
             /* No _ENC flags: Community Pairing v5 encrypts at the app layer and does not bond. */
@@ -315,6 +306,18 @@ static const struct ble_gatt_svc_def SERVICES[] = {
               .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP },
             { .uuid = &PAIR_TX_UUID.u, .access_cb = pair_access, .val_handle = &advp_handles.pair_tx,
               .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY },
+            { 0 },
+        },
+    },
+    /* Battery stays after Pair: inserting it earlier shifted pair_rx/pair_tx handles and
+     * broke bonded iPhones' cached GATT tables (Service Changed only covered the new pair
+     * range). New services must be appended at the end, never inserted. */
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = BLE_UUID16_DECLARE(0x180F),
+        .characteristics = (struct ble_gatt_chr_def[]){
+            { .uuid = BLE_UUID16_DECLARE(0x2A19), .access_cb = battery_access, .val_handle = &advp_handles.battery,
+              .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC | BLE_GATT_CHR_F_NOTIFY },
             { 0 },
         },
     },
