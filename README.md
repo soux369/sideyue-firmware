@@ -128,3 +128,12 @@ BLE HID レポート（ID 1〜5）、AdvLink コマンド、絶対タッチの�
 - 本リポジトリのライセンスは **Apache License 2.0**（[LICENSE](LICENSE)）です。
 - 上流由来（MuseDive HID / Meta Muse Gadget SDK / TinyUSB / ESP32 iPhone Agent / ESP-IDF 部品）と自作部分のライセンス整理・提案については [NOTICE](NOTICE)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、および [LICENSES/README.md](LICENSES/README.md) を参照してください。
 - ビルド済みバイナリ（`.bin`）を再配布する場合は、`LICENSES/` ディレクトリ一式を必ず同梱してください。
+
+## リンク
+
+- Side Yue公式サイト: https://sideyue.yuechan.moe/
+- セットアップガイド（動画付き）: https://sideyue.yuechan.moe/guide.html
+- App Store: https://apps.apple.com/jp/app/side-yue/id6850306166
+- 基板ファームウェア: https://github.com/soux369/sideyue-firmware
+- PCペアリングツール: https://github.com/soux369/sideyue-pair
+- X記事「Side Yue セットアップガイド」: https://x.com/mono0261_app/status/2137904382335418616
