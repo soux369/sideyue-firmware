@@ -13,7 +13,7 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-chips=(esp32s3 esp32c3 esp32c6 esp32)
+chips=(esp32s3 esp32c3 esp32c6 esp32h2 esp32)
 
 # Licence guard, on the whole link map: the Jollybot avatar, sanoTTS / Open JTalk, esp_new_jpeg (Espressif-chips-only
 # licence) and the Muse SDK's runtime (its components' archives, Link's BLE server, the Noise session and its xplat
